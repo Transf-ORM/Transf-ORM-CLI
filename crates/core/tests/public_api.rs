@@ -26,3 +26,21 @@ fn public_facade_builds_and_converts_a_pivot() {
     let expected = api::export(&parsed, "pivot").expect("pivot export failed");
     assert_eq!(converted.content, expected);
 }
+
+#[test]
+fn public_facade_exposes_ir_types_and_orm_lookup() {
+    let orm = api::find("PRISMA").expect("Prisma should be registered");
+    assert_eq!(orm.name, "prisma");
+    assert_eq!(orm.display_name, "Prisma");
+    assert!(api::find("unknown").is_none());
+
+    let _: Option<api::Schema> = None;
+    let _: Option<api::Table> = None;
+    let _: Option<api::Column> = None;
+    let _: Option<api::Enum> = None;
+    let _: Option<api::View> = None;
+    let _: Option<api::Index> = None;
+    let _: Option<api::ForeignKey> = None;
+    let _: Option<api::OrmKind> = None;
+    let _: Option<api::OrmMetadata> = None;
+}

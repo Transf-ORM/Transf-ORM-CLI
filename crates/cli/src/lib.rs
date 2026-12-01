@@ -41,20 +41,15 @@ fn run_convert(config: &GlobalConfig, path: std::path::PathBuf, from: Option<Str
     let (from, orm_display_name) = if let Some(name) = from {
         step(config, format!("Using ORM forced by --from: {name}"));
 
-        let supported = api::orm_names();
+        let orm = api::find(&name).unwrap_or_else(|| {
+            eprintln!(
+                "error: unknown ORM '{name}'. Valid options: {}",
+                api::orm_names().join(", ")
+            );
+            std::process::exit(1);
+        });
 
-        let canonical_name = supported
-            .iter()
-            .find(|candidate| candidate.eq_ignore_ascii_case(&name))
-            .unwrap_or_else(|| {
-                eprintln!(
-                    "error: unknown ORM '{name}'. Valid options: {}",
-                    supported.join(", ")
-                );
-                std::process::exit(1);
-            });
-
-        (canonical_name.to_string(), canonical_name.to_string())
+        (orm.name.to_owned(), orm.display_name.to_owned())
     } else {
         step(config, format!("Detecting ORM format for {path_str}"));
 

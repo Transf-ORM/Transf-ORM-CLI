@@ -21,13 +21,28 @@ use crate::registry;
 pub use crate::config::{DebugLevel, GlobalConfig};
 pub use crate::exporter::ExportError;
 pub use crate::importer::{ImportError, ImportErrorKind, SourceLocation};
-pub use crate::pivot::metadata::UnknownFeature;
-pub use crate::pivot::relation::{CascadeOptions, JunctionTable, Relation, RelationKind};
+pub use crate::pivot::metadata::{OrmKind, OrmMetadata, UnknownFeature};
+pub use crate::pivot::procedure::{
+    ForEach, Function, FunctionLanguage, FunctionParam, ParamMode, StoredProcedure, Trigger,
+    TriggerEvent, TriggerTiming, Volatility,
+};
+pub use crate::pivot::relation::{
+    CascadeOptions, ForeignKey, JunctionTable, ReferentialAction, Relation, RelationKind,
+};
+pub use crate::pivot::table::{
+    Behavior, CheckConstraint, Column, Index, IndexColumn, IndexType, Inheritance, NullsPosition,
+    PrimaryKey, SortDirection, Table, UniqueConstraint,
+};
 pub use crate::pivot::types::{DbHint, DefaultFn, LiteralValue};
-pub use crate::pivot::{ColumnType, DatabaseKind, DefaultValue, ScalarType, Schema as Pivot};
+pub use crate::pivot::view::{MaterializedView, RefreshStrategy, View, ViewColumn};
+pub use crate::pivot::{
+    ColumnType, CompositeType, CompositeTypeField, DatabaseKind, DbSchema, DefaultValue, Enum,
+    EnumValue, Extension, ScalarType, Schema, Schema as Pivot, Sequence,
+};
 
 /// An ORM identified from a schema file's extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DetectedOrm {
     /// Lowercase ORM identifier understood by the API.
     pub name: &'static str,
@@ -39,6 +54,7 @@ pub struct DetectedOrm {
 
 /// Result of a schema conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TransformOutput {
     /// Rendered schema in the requested target format.
     pub content: String,
@@ -50,6 +66,7 @@ pub struct TransformOutput {
 
 /// Error returned by public façade operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ApiError {
     /// The named source or target ORM is unknown.
     UnknownOrm(String),
@@ -124,11 +141,32 @@ pub fn detect(path: impl AsRef<Path>) -> Option<DetectedOrm> {
     let path = path.as_ref().to_string_lossy();
     let orm = registry::detect(&path)?;
 
-    Some(DetectedOrm {
+    Some(describe_orm(orm))
+}
+
+fn describe_orm(orm: &registry::OrmDescriptor) -> DetectedOrm {
+    DetectedOrm {
         name: orm.name,
         display_name: orm.display_name,
         certain: orm.certain,
-    })
+    }
+}
+
+/// Find a registered ORM by name (case-insensitive).
+///
+/// Returns `None` when the ORM is unknown.
+///
+/// # Examples
+///
+/// ```
+/// use transf_orm_core::api;
+///
+/// let orm = api::find("PRISMA").unwrap();
+/// assert_eq!(orm.name, "prisma");
+/// assert_eq!(orm.display_name, "Prisma");
+/// ```
+pub fn find(name: &str) -> Option<DetectedOrm> {
+    registry::find_by_name(name).map(describe_orm)
 }
 
 /// Return lowercase names of all registered ORMs.
