@@ -63,14 +63,16 @@ for n in "${SIZES[@]}"; do
 
     valgrind --tool=callgrind --callgrind-out-file="$out/callgrind-$n.out" \
         "$BIN" convert --from prisma "$schema" >/dev/null 2>&1
-    callgrind_annotate --inclusive=yes --threshold=99 "$out/callgrind-$n.out" \
+    callgrind_annotate --inclusive=yes --auto=no --threshold=0.5 "$out/callgrind-$n.out" \
         > "$out/cpu-$n.txt" 2>&1
     rm "$out/callgrind-$n.out"
 
     # ── Memory ──────────────────────────────────────────────────────────────
     heaptrack -o "/tmp/heaptrack-$n" "$BIN" convert --from prisma "$schema" >/dev/null 2>&1
-    heaptrack_print -f "/tmp/heaptrack-$n.gz" -t 0 -p 1 -n 15 -a 0 -T 0 \
-        --flamegraph-cost-type peak -F "/tmp/peak-$n.stacks" > "$out/heap-$n.txt" 2>&1
+    heaptrack_print -f "/tmp/heaptrack-$n.gz" -t 1 -p 1 -n 10 -s 3 -a 0 -T 0 \
+        > "$out/heap-$n.txt" 2>&1
+    heaptrack_print -f "/tmp/heaptrack-$n.gz" -t 0 -p 0 -a 0 -T 0 \
+        --flamegraph-cost-type peak -F "/tmp/peak-$n.stacks" > /dev/null 2>&1
 
     python3 - "$n" "$(stat -c%s "$schema")" "$total" "$pest" "$ast" "$import" "$json" \
         "/tmp/peak-$n.stacks" > "$out/stages-$n.md" <<'EOF'

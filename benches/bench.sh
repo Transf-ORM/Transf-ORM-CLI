@@ -40,7 +40,7 @@ BENCH_GID=$(id -g)
 BENCH_CACHE=${BENCH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/transf-orm-bench}
 BENCH_COMMIT=$(git rev-parse --short HEAD)
 BENCH_DIRTY=no
-git diff --quiet HEAD -- crates Cargo.toml Cargo.lock benches || BENCH_DIRTY=yes
+git diff --quiet HEAD -- crates Cargo.toml Cargo.lock benches ':!benches/results' || BENCH_DIRTY=yes
 mkdir -p "$BENCH_CACHE" benches/results
 
 compose=("$ENGINE" compose -f benches/compose.yaml)

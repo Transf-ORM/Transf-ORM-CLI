@@ -161,8 +161,8 @@ binary is not touched. For each size it writes, in
 | File | Content |
 |---|---|
 | `stages-<n>.md` | instructions and peak heap split by stage (parsing, AST, resolution, JSON, rest) |
-| `cpu-<n>.txt` | callgrind, inclusive instructions per function (`callgrind_annotate --inclusive=yes`) |
-| `heap-<n>.txt` | heaptrack, the 15 call sites that hold the most memory at the peak |
+| `cpu-<n>.txt` | callgrind, inclusive instructions per function above 0.5 % of the total |
+| `heap-<n>.txt` | heaptrack, the 10 call sites that hold the most memory at the peak |
 
 How the stages are measured:
 
