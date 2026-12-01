@@ -215,35 +215,7 @@ pub(super) fn resolve_models(
                 .iter()
                 .filter(|r| r.owner == raw.name || r.target == raw.name)
             {
-                let is_owner = ri.owner == raw.name;
-                let other_name = if is_owner { &ri.target } else { &ri.owner };
-                let back_field = raw_models
-                    .iter()
-                    .find(|m| &m.name == other_name)
-                    .and_then(|m| {
-                        m.fields.iter().find(|f| {
-                            if f.base_type != raw.name {
-                                return false;
-                            }
-                            let f_rel_name = f
-                                .attr("relation")
-                                .and_then(|a| a.named("name").or_else(|| a.positional(0)))
-                                .and_then(|v| v.as_str());
-                            match (ri.rel_name.as_deref(), f_rel_name) {
-                                (Some(rn), Some(fn_)) => rn == fn_,
-                                (None, None) => true,
-                                _ => false,
-                            }
-                        })
-                    });
-                let back_is_array = back_field.map(|f| f.is_array).unwrap_or(true);
-                let kind = if back_is_array {
-                    RelationKind::OneToMany
-                } else {
-                    RelationKind::OneToOne {
-                        owner_table: ri.owner.clone(),
-                    }
-                };
+                let kind = relation_kind(ri, &raw_models);
                 table.relations.push(Relation {
                     name: ri.rel_name.clone(),
                     kind,
@@ -288,6 +260,42 @@ pub(super) fn resolve_models(
             Ok(table)
         })
         .collect()
+}
+
+/// Cardinality of the relation described by `ri`, the same on both sides.
+///
+/// It is read from the back field: the field of the referenced model
+/// (`ri.target`) that points back to the FK owner without declaring
+/// `fields:`, with the same relation name. `User.posts Post[]` (a list) makes
+/// `Post.author` a one-to-many; `User.profile Profile?` makes `Profile.user` a
+/// one-to-one. Excluding the fields that declare `fields:` keeps a
+/// self-relation (`Comment.parent` / `Comment.replies`) from matching its own
+/// FK side. Without a back field, the relation is treated as one-to-many.
+fn relation_kind(ri: &RelInfo, raw_models: &[RawModel]) -> RelationKind {
+    let back_field = raw_models
+        .iter()
+        .find(|m| m.name == ri.target)
+        .and_then(|m| {
+            m.fields.iter().find(|f| {
+                if f.base_type != ri.owner {
+                    return false;
+                }
+                let rel_attr = f.attr("relation");
+                if rel_attr.is_some_and(|a| a.named("fields").is_some()) {
+                    return false;
+                }
+                let f_rel_name = rel_attr
+                    .and_then(|a| a.named("name").or_else(|| a.positional(0)))
+                    .and_then(|v| v.as_str());
+                f_rel_name == ri.rel_name.as_deref()
+            })
+        });
+    match back_field {
+        Some(f) if !f.is_array => RelationKind::OneToOne {
+            owner_table: ri.owner.clone(),
+        },
+        _ => RelationKind::OneToMany,
+    }
 }
 
 fn build_scalar_table(
