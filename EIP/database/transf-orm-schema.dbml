@@ -230,6 +230,8 @@ Table pull_requests {
   project_id      UUID [not null, ref: > projects.id]
   job_id          UUID [ref: > transform_jobs.id]
   provider_pr_id  varchar(255) [not null]
+  number          integer [not null, note: 'numéro affiché chez le provider (#42)']
+  branch          varchar(255) [not null, note: 'branche créée pour la PR']
   url             varchar(1024) [not null]
   status          pr_status [not null, default: 'open']
   created_at      timestamptz [not null, default: `now()`]
