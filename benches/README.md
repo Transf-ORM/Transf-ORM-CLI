@@ -12,7 +12,7 @@ ENGINE=podman bash benches/bench.sh   # Podman instead of Docker
 
 Requirements on the host: Docker (or Podman) and git. Everything else (Rust toolchain,
 valgrind, hyperfine, Python, GNU time) comes from the reference image. A full run takes
-about 10 minutes, mostly valgrind on the largest schema.
+about 5 minutes on a recent laptop, mostly valgrind on the largest schema.
 
 The same run happens in CI (`.github/workflows/bench.yml`) on every pull request that
 changes `benches/`, and on demand from the Actions tab ("Benchmark" → "Run workflow").
