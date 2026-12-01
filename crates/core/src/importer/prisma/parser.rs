@@ -289,8 +289,19 @@ fn parse_field_type(pair: Pair<Rule>) -> (String, Option<String>, bool, bool) {
     }
 }
 
+/// Maximum nesting depth of an attribute value (arrays and function calls).
+///
+/// Real schemas stay within a few levels (`@default(dbgenerated("..."))`,
+/// `@@index([a(sort: Desc), b])`). Without a limit, the recursion of
+/// [`parse_attr_value`] can overflow the stack on input that pest accepts,
+/// which aborts the process instead of returning an error (#210).
+pub(super) const MAX_ATTR_VALUE_DEPTH: usize = 128;
+
 /// Parse an `arg_list` pair into a list of raw arguments.
-fn parse_arg_list(arg_list: Pair<Rule>) -> Result<Vec<RawArg>, ImportError> {
+///
+/// `depth` is the number of arrays and function calls enclosing the values of
+/// the list: 0 for the arguments of an attribute.
+fn parse_arg_list(arg_list: Pair<Rule>, depth: usize) -> Result<Vec<RawArg>, ImportError> {
     let mut args = Vec::new();
     for arg_pair in arg_list.into_inner() {
         let child = arg_pair.into_inner().next().unwrap();
@@ -298,11 +309,11 @@ fn parse_arg_list(arg_list: Pair<Rule>) -> Result<Vec<RawArg>, ImportError> {
             Rule::named_arg => {
                 let mut na = child.into_inner();
                 let key = na.next().unwrap().as_str().to_string();
-                let val = parse_attr_value(na.next().unwrap())?;
+                let val = parse_attr_value(na.next().unwrap(), depth)?;
                 args.push(RawArg::Named(key, val));
             }
             Rule::positional_arg => {
-                let val = parse_attr_value(child.into_inner().next().unwrap())?;
+                let val = parse_attr_value(child.into_inner().next().unwrap(), depth)?;
                 args.push(RawArg::Positional(val));
             }
             _ => {}
@@ -316,7 +327,7 @@ pub(super) fn parse_attribute(pair: Pair<Rule>) -> Result<RawAttr, ImportError> 
     let path = inner.next().unwrap().as_str().to_string();
     let args = if let Some(args_pair) = inner.next() {
         if let Some(arg_list) = args_pair.into_inner().next() {
-            parse_arg_list(arg_list)?
+            parse_arg_list(arg_list, 0)?
         } else {
             Vec::new()
         }
@@ -326,7 +337,23 @@ pub(super) fn parse_attribute(pair: Pair<Rule>) -> Result<RawAttr, ImportError> 
     Ok(RawAttr { path, args })
 }
 
-fn parse_attr_value(pair: Pair<Rule>) -> Result<RawValue, ImportError> {
+/// Parse an `attr_value` pair enclosed in `depth` arrays or function calls
+/// (0 for a top-level argument).
+///
+/// # Errors
+///
+/// Returns an [`ImportErrorKind::Schema`](crate::importer::ImportErrorKind) error when
+/// the value is nested deeper than [`MAX_ATTR_VALUE_DEPTH`], or when a number
+/// literal is out of range.
+fn parse_attr_value(pair: Pair<Rule>, depth: usize) -> Result<RawValue, ImportError> {
+    if depth > MAX_ATTR_VALUE_DEPTH {
+        let start = pair.as_span().start();
+        let input = pair.as_span().get_input();
+        return Err(ImportError::schema(format!(
+            "attribute value nested too deeply (more than {MAX_ATTR_VALUE_DEPTH} levels of lists or function calls)"
+        ))
+        .with_location(SourceLocation::from_byte_range(input, start, start + 1)));
+    }
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
         Rule::string_lit => {
@@ -355,14 +382,17 @@ fn parse_attr_value(pair: Pair<Rule>) -> Result<RawValue, ImportError> {
             }),
         Rule::identifier => Ok(RawValue::Ident(inner.as_str().to_string())),
         Rule::array_value => {
-            let items: Result<Vec<_>, _> = inner.into_inner().map(parse_attr_value).collect();
+            let items: Result<Vec<_>, _> = inner
+                .into_inner()
+                .map(|item| parse_attr_value(item, depth + 1))
+                .collect();
             Ok(RawValue::Array(items?))
         }
         Rule::function_call => {
             let mut fc = inner.into_inner();
             let name = fc.next().unwrap().as_str().to_string();
             let args = if let Some(arg_list) = fc.next() {
-                parse_arg_list(arg_list)?
+                parse_arg_list(arg_list, depth + 1)?
             } else {
                 Vec::new()
             };
