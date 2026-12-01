@@ -40,7 +40,22 @@ Critères envisagés (RDV 2) : préservation ≥ 95 %, validité 100 %, 0 % de p
 - **Information présente (✅ + 🟡) : 93,0 %**.
 - **Perte silencieuse (❌ + ⛔) : 7,0 %**, loin du 0 % visé.
 
-### Détail par catégorie
+### Après la correction des relations (#238)
+
+#238 corrige le type des relations (#233). Même schéma, même méthode : exactement les 10 relations fausses passent à `oneToMany`, rien d'autre ne change dans le pivot.
+
+| | Avant (`dde3e33`) | Après #238 |
+|---|---:|---:|
+| ✅ Préservé | 318 (89,6 %) | **328 (92,4 %)** |
+| 🟡 Approximé | 12 (3,4 %) | 12 (3,4 %) |
+| ❌ Perdu | 15 (4,2 %) | 15 (4,2 %) |
+| ⛔ Faux | 10 (2,8 %) | **0** |
+| Information présente (✅ + 🟡) | 93,0 % | **95,8 %** |
+| Perte silencieuse (❌ + ⛔) | 7,0 % | **4,2 %** |
+
+Il n'y a plus d'information fausse dans le pivot ; il reste des pertes et des approximations, suivies par #234 à #237.
+
+### Détail par catégorie (avant #238)
 
 | Catégorie | ✅ | 🟡 | ❌ | ⛔ | Commentaire |
 |---|---:|---:|---:|---:|---|
@@ -75,9 +90,9 @@ Les autres pertes : le nom SQL des index (`map:` n'est pas lu, seul `name:` l'es
 
 | Origine | Éléments | Correction |
 |---|---:|---|
-| Bug de l'importeur | 22 | type des relations (10), `@db.*` → scalaire (10), nom d'index `map:` (1), liste `schemas` (1) |
-| Limite du pivot | 13 | types des colonnes de vue (7), commentaires de documentation (6) |
-| Spécifique à Prisma | 2 | bloc `generator` et alias → métadonnées récupérables (`unknownFeatures`) |
+| Bug de l'importeur | 22 | type des relations (10, corrigé par #238), `@db.*` → scalaire (10, #235), nom d'index `map:` (1, #234), liste `schemas` (1, #237) |
+| Limite du pivot | 13 | types des colonnes de vue (7, #236), commentaires de documentation (6, #237) |
+| Spécifique à Prisma | 2 | bloc `generator` et alias → métadonnées récupérables (`unknownFeatures`, #237) |
 
 Une fois ces corrections faites, `test.prisma` passerait à **100 % préservé** (sur ce schéma), critère « 0 % de perte silencieuse » compris.
 
@@ -94,18 +109,18 @@ Soit **6 éléments sur 355 (1,7 %)**, chacun de l'ordre de quelques minutes à 
 
 ## Critères proposés
 
-| Critère | Seuil | Aujourd'hui |
-|---|---|---|
-| Préservation (✅) sur un schéma de référence | ≥ 97 % | 89,6 % |
-| Validité : sortie exploitable ou erreur localisée | 100 %, **jamais de crash** | 100 % (avec #231) |
-| Perte silencieuse (❌ + ⛔) | 0 % : toute perte est signalée | 7,0 % |
-| Éléments à décision manuelle à l'export | tous listés dans un rapport, avec une proposition | pas de rapport |
+| Critère | Seuil | `dde3e33` | Après #238 |
+|---|---|---|---|
+| Préservation (✅) sur un schéma de référence | ≥ 97 % | 89,6 % | 92,4 % |
+| Validité : sortie exploitable ou erreur localisée | 100 %, **jamais de crash** | 100 % (avec #231) | 100 % (avec #231) |
+| Perte silencieuse (❌ + ⛔) | 0 % : toute perte est signalée | 7,0 % | 4,2 % |
+| Éléments à décision manuelle à l'export | tous listés dans un rapport, avec une proposition | pas de rapport | pas de rapport |
 
 ## Prochaines étapes
 
-1. Corriger le type des relations (bug, le plus grave).
-2. Lire `map:` sur les index, aligner les scalaires sur `@db.*`, remplir `dbSchemas`.
-3. Ajouter un `ColumnType` aux colonnes de vue et un champ de documentation au pivot (nouvelle `pivot_version`).
-4. Garder `generator` et les alias en `unknownFeatures`.
+1. ~~Corriger le type des relations~~ : fait dans #238 (#233).
+2. Lire `map:` sur les index (#234), aligner les scalaires sur `@db.*` (#235), remplir `dbSchemas` (#237).
+3. Ajouter un `ColumnType` aux colonnes de vue (#236) et un champ de documentation au pivot (#237) (nouvelle `pivot_version`).
+4. Garder `generator` et les alias en `unknownFeatures` (#237).
 5. Automatiser cette mesure : un test qui compare `test.prisma` à un inventaire attendu, pour suivre le taux à chaque PR.
 6. Refaire la mesure sur 2 ou 3 schémas Prisma publics de projets réels, pour ne pas optimiser sur un seul fichier.
