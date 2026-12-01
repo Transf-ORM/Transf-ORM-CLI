@@ -5,7 +5,7 @@
 # `bash benches/bench.sh`, not directly. Protocol: see benches/README.md.
 # Output: benches/results/<YYYY-MM-DD>-<commit>-env<version>/
 #
-# Usage:  bash benches/bench.sh [sizes...]      (default: 10 100 1000 5000)
+# Usage:  bash benches/bench.sh [sizes...]      (default: 10 50 100 200 500 1000)
 # Env:    RUNS (default 30), WARMUP (default 3), RSS_RUNS (default 5),
 #         INSTR_RUNS (default 3)
 
@@ -19,7 +19,7 @@ if [ -z "${TRANSF_ORM_BENCH_ENV:-}" ]; then
 fi
 
 SIZES=("$@")
-[ ${#SIZES[@]} -eq 0 ] && SIZES=(10 100 1000 5000)
+[ ${#SIZES[@]} -eq 0 ] && SIZES=(10 50 100 200 500 1000)
 RUNS=${RUNS:-30}
 WARMUP=${WARMUP:-3}
 RSS_RUNS=${RSS_RUNS:-5}

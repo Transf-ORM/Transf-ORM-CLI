@@ -9,7 +9,7 @@ on:
     inputs:
       sizes:
         description: "Schema sizes, in models"
-        default: "10 100 1000 5000"
+        default: "10 50 100 200 500 1000"
   pull_request:
     branches: [dev]
     paths:
@@ -28,7 +28,7 @@ jobs:
 
       - name: Run the benchmark in the reference environment
         env:
-          SIZES: ${{ inputs.sizes || '10 100 1000' }}
+          SIZES: ${{ inputs.sizes || '10 50 100 200 500' }}
         run: |
           bash benches/bench.sh $SIZES
           echo "RESULTS=$(ls -td benches/results/*/ | head -1)" >> "$GITHUB_ENV"

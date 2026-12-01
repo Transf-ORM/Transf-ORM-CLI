@@ -4,8 +4,9 @@ This folder measures how `transf-orm convert` behaves as the schema grows, on Pr
 schemas of increasing size, **always in the same environment**.
 
 ```bash
-bash benches/bench.sh                 # 10, 100, 1,000 and 5,000 models
+bash benches/bench.sh                 # 10, 50, 100, 200, 500 and 1,000 models
 bash benches/bench.sh 10 100          # only some sizes
+bash benches/bench.sh 5000            # stress size
 RUNS=50 bash benches/bench.sh         # more time runs
 ENGINE=podman bash benches/bench.sh   # Podman instead of Docker
 ```
@@ -95,10 +96,16 @@ back-relation, a `@@map` and two `@@index`. One model in ten adds a compound
 
 | Models | Size | Role |
 |---:|---:|---|
-| 10 | ~8 KB | close to a small real project (`test.prisma` is 9.4 KB); mostly measures startup |
-| 100 | ~78 KB | medium project |
-| 1,000 | ~780 KB | large monorepo schema |
-| 5,000 | ~3.9 MB | stress size, shows the growth trend |
+| 10 | ~8 KB | small project (`test.prisma` is 9.4 KB); mostly measures process startup |
+| 50 | ~39 KB | medium open-source product: documenso has 58 models |
+| 100 | ~78 KB | large open-source product: cal.com has 100 models |
+| 200 | ~156 KB | very large application |
+| 500 | ~390 KB | upper bound of real schemas |
+| 1,000 | ~780 KB | beyond real schemas; shows the growth trend |
+
+Model counts of real schemas: `schema.prisma` of documenso and cal.com on GitHub, counted
+on 2026-12-01. **5,000 models** (~3.9 MB) is no longer measured by default: it is a stress
+case only, run explicitly with `bash benches/bench.sh 5000`.
 
 The schemas are generated inside the container and never written to the repository.
 
@@ -137,6 +144,35 @@ committed**:
 `results/2026-11-12-0de65ad/` was measured on a laptop, outside any controlled
 environment (`machine.md`). It is kept as history but is not comparable with the results
 of environment v1 and later.
+
+## Profiling
+
+```bash
+bash benches/bench.sh profile                # 200 and 1,000 models
+bash benches/bench.sh profile 1000 5000      # other sizes
+```
+
+`profile.sh` runs in the same environment as the measurement (compose service `profile`,
+same isolation and resources), on a separate build with line tables
+(`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, in its own target folder): the measured
+binary is not touched. For each size it writes, in
+`benches/results/<date>-<commit>-env<version>/profile/`:
+
+| File | Content |
+|---|---|
+| `stages-<n>.md` | instructions and peak heap split by stage (parsing, AST, resolution, JSON, rest) |
+| `cpu-<n>.txt` | callgrind, inclusive instructions per function (`callgrind_annotate --inclusive=yes`) |
+| `heap-<n>.txt` | heaptrack, the 15 call sites that hold the most memory at the peak |
+
+How the stages are measured:
+
+- **Instructions**: one callgrind run per stage, collecting only inside the stage's entry
+  function (`--toggle-collect`): `pest::parser_state::state` (parsing), `parse_model_block`
+  and the other `parser.rs` functions (AST), `parse_schema` minus those two (resolution,
+  inlined into `parse_schema`), `Schema::to_canonical_json` (JSON). The rest is the total
+  minus `parse_schema` and `to_canonical_json`.
+- **Peak heap**: heaptrack lists the allocations alive at the peak with their backtrace;
+  each one goes to the innermost stage found in it.
 
 ## Known limits
 

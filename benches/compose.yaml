@@ -35,7 +35,7 @@ services:
 
   # Measures the binary built by `prepare`: no network, one pinned CPU, 4 GB of
   # memory without swap. Only benches/results/ is writable.
-  bench:
+  bench: &measure
     <<: *common
     depends_on:
       prepare:
@@ -62,3 +62,10 @@ services:
       - ${BENCH_CACHE:?run benches/bench.sh}:/cache
       - ./results:/src/benches/results
     entrypoint: ["bash", "benches/run.sh"]
+
+  # Profiles where the instructions and the peak heap go (benches/profile.sh),
+  # with the same isolation and resources as `bench`. Not part of the
+  # environment version: it does not produce reference measurements.
+  profile:
+    <<: *measure
+    entrypoint: ["bash", "benches/profile.sh"]
