@@ -1,0 +1,45 @@
+name: Benchmark
+
+# Runs benches/ in the reference environment (benches/env/Dockerfile).
+# Instructions and peak heap are comparable with any other run of the same
+# environment version; the time of a shared runner is only indicative.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: "Schema sizes, in models"
+        default: "10 100 1000 5000"
+  pull_request:
+    branches: [dev]
+    paths:
+      - "benches/**"
+      - ".github/workflows/bench.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: benchmark
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the benchmark in the reference environment
+        env:
+          SIZES: ${{ inputs.sizes || '10 100 1000' }}
+        run: |
+          bash benches/bench.sh $SIZES
+          echo "RESULTS=$(ls -td benches/results/*/ | head -1)" >> "$GITHUB_ENV"
+
+      - name: Publish the summary
+        run: |
+          cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cat "$RESULTS/env.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: ${{ env.RESULTS }}
