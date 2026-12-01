@@ -10,7 +10,8 @@ RUNS=50 bash benches/bench.sh         # more time runs
 ENGINE=podman bash benches/bench.sh   # Podman instead of Docker
 ```
 
-Requirements on the host: Docker (or Podman) and git. Everything else (Rust toolchain,
+Requirements on the host: Docker with the compose plugin (or Podman with `podman compose`)
+and git, on an x86-64 machine. Everything else (Rust toolchain,
 valgrind, hyperfine, Python, GNU time) comes from the reference image. A full run takes
 about 5 minutes on a recent laptop, mostly valgrind on the largest schema.
 
@@ -21,21 +22,41 @@ changes `benches/`, and on demand from the Actions tab ("Benchmark" → "Run wor
 
 Before environment v1 (2026-12-01), results were measured directly on a developer's
 laptop: another machine, or the same one after a system update, could not reproduce
-them. Every measurement now runs in a **reference environment**, identical on any
-machine:
+them. Every measurement now runs in a **reference environment** defined by two files:
+
+- [`env/Dockerfile`](env/Dockerfile) pins the **software**;
+- [`compose.yaml`](compose.yaml) pins **how the measurement runs**: resources, isolation,
+  mounts.
 
 | | How it is fixed |
 |---|---|
-| OS, Rust toolchain | `rust:1.99.1-slim-trixie` image, pinned by digest in [`env/Dockerfile`](env/Dockerfile) |
+| OS, Rust toolchain | `rust:1.99.1-slim-trixie` image, pinned by digest |
 | valgrind, hyperfine, Python, GNU time | Debian packages installed from `snapshot.debian.org` at a fixed date: rebuilding the image later installs the same versions |
-| Build | `cargo build --release --locked` inside the image, with the same paths everywhere: the same commit gives the same binary (its sha256 is recorded) |
-| Isolation | no network during the measurement, pinned on one CPU (`BENCH_CPUSET`, default 2), 4 GB of memory, sources mounted read-only |
+| Build | compose service `prepare`: `cargo build --release --locked` inside the image, with the same paths everywhere. The same commit gives the same binary (its sha256 is recorded) |
+| Measurement | compose service `bench`: no network, pinned on one CPU (`BENCH_CPUSET`, default 2), 4 GB of memory without swap, sources mounted read-only, only `benches/results/` writable |
 
-`run.sh` refuses to run outside this environment: always go through `bench.sh`.
+`bench.sh` only fills in what compose cannot know (host user, cache folder, commit) and
+runs the two services. `run.sh` and `compose.yaml` refuse to run without it.
 
-Any change to `env/Dockerfile` (digest, snapshot date, packages) is a new environment:
-bump `BENCH_ENV_VERSION` in it. The version is part of the result folder's name, and
-results of different versions are not compared.
+Any change to `env/Dockerfile` or `compose.yaml` is a new environment: bump
+`BENCH_ENV_VERSION` in the Dockerfile. The version is part of the result folder's name,
+and results of different versions are not compared.
+
+### What the environment fixes, and what it cannot
+
+The environment makes the software, the binary and the resources identical; it cannot
+make the **processor** identical. So:
+
+- **instructions** and **peak heap**, which only depend on the binary and its input, are
+  the same on every machine: they are the reference metrics;
+- **time** depends on the host CPU and stays indicative.
+
+Measured on 2026-12-01, same commit, on a laptop and on a GitHub Actions runner:
+
+| Models | Instructions (laptop / CI) | Peak heap (laptop / CI) | Time (laptop / CI) |
+|---:|---|---|---|
+| 100 | 96.7 M / 96.7 M | 6.81 MB / 6.81 MB | 17.1 ms / 17.5 ms |
+| 1,000 | 1,066.4 M / 1,066.4 M | 65.87 MB / 65.87 MB | 187.7 ms / 199.1 ms |
 
 ## What is measured
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Benchmark `transf-orm convert` on synthetic Prisma schemas of increasing size.
 #
-# Runs inside the reference environment: start it with `bash benches/bench.sh`,
-# not directly. Protocol: see benches/README.md.
+# Runs inside the reference environment (benches/compose.yaml): start it with
+# `bash benches/bench.sh`, not directly. Protocol: see benches/README.md.
 # Output: benches/results/<YYYY-MM-DD>-<commit>-env<version>/
 #
 # Usage:  bash benches/bench.sh [sizes...]      (default: 10 100 1000 5000)
