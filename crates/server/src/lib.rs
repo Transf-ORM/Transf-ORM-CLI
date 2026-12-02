@@ -1,3 +1,5 @@
+pub mod db;
+
 use std::any::Any;
 use std::future::Future;
 use std::io;
