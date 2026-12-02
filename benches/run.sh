@@ -1,75 +1,104 @@
 #!/usr/bin/env bash
 # Benchmark `transf-orm convert` on synthetic Prisma schemas of increasing size.
 #
-# Protocol: see benches/README.md.
-# Output:   benches/results/<YYYY-MM-DD>-<commit>/
+# Runs inside the reference environment (benches/compose.yaml): start it with
+# `bash benches/bench.sh`, not directly. Protocol: see benches/README.md.
+# Output: benches/results/<YYYY-MM-DD>-<commit>-env<version>/
 #
-# Usage:    bash benches/run.sh [sizes...]      (default: 10 100 1000 5000)
-# Env:      RUNS (default 30), WARMUP (default 3), RSS_RUNS (default 5)
+# Usage:  bash benches/bench.sh [sizes...]      (default: 10 50 100 200 500 1000)
+# Env:    RUNS (default 30), WARMUP (default 3), RSS_RUNS (default 5),
+#         INSTR_RUNS (default 3)
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+if [ -z "${TRANSF_ORM_BENCH_ENV:-}" ]; then
+    echo "error: run the benchmark through the reference environment: bash benches/bench.sh" >&2
+    exit 1
+fi
+
 SIZES=("$@")
-[ ${#SIZES[@]} -eq 0 ] && SIZES=(10 100 1000 5000)
+[ ${#SIZES[@]} -eq 0 ] && SIZES=(10 50 100 200 500 1000)
 RUNS=${RUNS:-30}
 WARMUP=${WARMUP:-3}
 RSS_RUNS=${RSS_RUNS:-5}
-BIN=target/release/transf-orm
+INSTR_RUNS=${INSTR_RUNS:-3}
+SCHEMA_DIR=${SCHEMA_DIR:-benches/schemas}
+BIN=${CARGO_TARGET_DIR:-target}/release/transf-orm
 GNU_TIME=/usr/bin/time
 
-for tool in hyperfine python3 "$GNU_TIME"; do
-    command -v "$tool" >/dev/null || { echo "error: $tool is required" >&2; exit 1; }
-done
-"$GNU_TIME" --version 2>&1 | grep -q GNU || { echo "error: $GNU_TIME must be GNU time" >&2; exit 1; }
-
-commit=$(git rev-parse --short HEAD)
+commit=${BENCH_COMMIT:?set by benches/bench.sh}
 dirty=""
-git diff --quiet HEAD -- crates Cargo.toml Cargo.lock || dirty=" (uncommitted changes in crates/)"
-out="benches/results/$(date +%F)-$commit"
-mkdir -p "$out" benches/schemas
+[ "${BENCH_DIRTY:-no}" = yes ] && dirty=" (uncommitted changes)"
+out="benches/results/$(date +%F)-$commit-env$TRANSF_ORM_BENCH_ENV"
+mkdir -p "$out" "$SCHEMA_DIR"
 
 echo "==> Building release binary"
-cargo build --release --quiet
+cargo build --release --locked --quiet
 
-# ── Machine ─────────────────────────────────────────────────────────────────
+# ── Environment ─────────────────────────────────────────────────────────────
 {
-    echo "# Measurement machine"
+    echo "# Measurement environment"
+    echo
+    echo "## Reference environment (identical on every machine)"
+    echo
+    echo "| | |"
+    echo "|---|---|"
+    echo "| Environment version | $TRANSF_ORM_BENCH_ENV ([benches/env/Dockerfile](../../env/Dockerfile)) |"
+    echo "| Image | \`${BENCH_IMAGE:-?}\` |"
+    echo "| Image id | \`${BENCH_IMAGE_ID:-?}\` |"
+    echo "| Debian snapshot | $SNAPSHOT |"
+    echo "| OS (image) | $(. /etc/os-release && echo "$PRETTY_NAME") |"
+    echo "| rustc | $(rustc --version) |"
+    echo "| valgrind | $(valgrind --version) |"
+    echo "| hyperfine | $(hyperfine --version) |"
+    echo "| Commit | \`$commit\`$dirty |"
+    echo "| Binary | $(stat -c%s "$BIN") bytes, sha256 \`$(sha256sum "$BIN" | cut -c1-16)\` |"
+    echo
+    echo "## Host (affects time only)"
     echo
     echo "| | |"
     echo "|---|---|"
     echo "| Date | $(date '+%F %T %Z') |"
-    echo "| Commit | \`$commit\`$dirty |"
-    echo "| CPU | $(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1) |"
-    echo "| Cores / threads | $(lscpu -p=CORE | grep -v '^#' | sort -u | wc -l) / $(nproc) |"
-    echo "| RAM | $(free -h | awk '/^Mem:/ {print $2}') |"
-    echo "| OS | $( (. /etc/os-release && echo "$PRETTY_NAME") 2>/dev/null || uname -s) |"
+    echo "| CPU | $(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -1) |"
+    echo "| Logical CPUs / pinned on | $(grep -c ^processor /proc/cpuinfo) / ${BENCH_CPUSET:-not pinned} |"
+    echo "| RAM | $(awk '/^MemTotal:/ {printf "%.1f GB", $2 / 1048576}' /proc/meminfo) |"
     echo "| Kernel | $(uname -r) |"
     echo "| CPU governor | $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo n/a) |"
-    echo "| Power | $(cat /sys/class/power_supply/A*/online 2>/dev/null | head -1 | sed 's/1/AC/;s/0/battery/' || echo n/a) |"
-    echo "| rustc | $(rustc --version) |"
-    echo "| hyperfine | $(hyperfine --version) |"
-    echo "| Binary size | $(stat -c%s "$BIN") bytes |"
-    echo "| Runs / warmup | $RUNS / $WARMUP (RSS: $RSS_RUNS runs, max kept) |"
-} > "$out/machine.md"
+    echo "| Runs | time: $RUNS (+ $WARMUP warmup); instructions: $INSTR_RUNS; max RSS: $RSS_RUNS (max kept) |"
+} > "$out/env.md"
 
 # ── Measurements ────────────────────────────────────────────────────────────
+# Instructions (valgrind cachegrind) and peak heap (valgrind DHAT) do not depend
+# on the machine: they are the reference metrics. Wall time does, it is only
+# indicative and compared on the same host.
+instructions() {
+    valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null \
+        "$BIN" convert --from prisma "$1" 2>&1 >/dev/null |
+        sed -n 's/.*I[[:space:]]*refs:[[:space:]]*//p' | tr -d ,
+}
+
+peak_heap() {
+    valgrind --tool=dhat --dhat-out-file=/dev/null \
+        "$BIN" convert --from prisma "$1" 2>&1 >/dev/null |
+        sed -n 's/.*At t-gmax:[[:space:]]*\([0-9,]*\) bytes.*/\1/p' | tr -d ,
+}
+
 summary_rows=()
 for n in "${SIZES[@]}"; do
-    schema="benches/schemas/models-$n.prisma"
+    schema="$SCHEMA_DIR/models-$n.prisma"
     python3 benches/gen_schema.py "$n" > "$schema"
-    size_kb=$(awk -v b="$(stat -c%s "$schema")" 'BEGIN {printf "%.1f", b / 1024}')
+    schema_bytes=$(stat -c%s "$schema")
 
     # The run is only meaningful if the conversion succeeds.
     "$BIN" convert --from prisma "$schema" > /dev/null
 
-    echo "==> $n models ($size_kb KB)"
-    hyperfine --warmup "$WARMUP" --runs "$RUNS" --shell=none --output=null \
-        --export-json "$out/hyperfine-$n.json" \
-        --export-markdown "$out/hyperfine-$n.md" \
-        --command-name "convert $n models" \
-        "$BIN convert --from prisma $schema"
+    echo "==> $n models ($((schema_bytes / 1024)) KB)"
+
+    instr=()
+    for _ in $(seq "$INSTR_RUNS"); do instr+=("$(instructions "$schema")"); done
+    heap=$(peak_heap "$schema")
 
     max_rss=0
     for _ in $(seq "$RSS_RUNS"); do
@@ -77,23 +106,36 @@ for n in "${SIZES[@]}"; do
         [ "$rss" -gt "$max_rss" ] && max_rss=$rss
     done
 
-    row=$(python3 - "$out/hyperfine-$n.json" <<'EOF'
-import json, sys
-r = json.load(open(sys.argv[1]))["results"][0]
+    hyperfine --warmup "$WARMUP" --runs "$RUNS" --shell=none --output=null --style=basic \
+        --export-json "$out/hyperfine-$n.json" \
+        --command-name "convert $n models" \
+        "$BIN convert --from prisma $schema"
+
+    summary_rows+=("$(python3 - "$out/hyperfine-$n.json" "$n" "$schema_bytes" "$heap" "$max_rss" "${instr[@]}" <<'EOF'
+import json, statistics, sys
+path, n, schema_bytes, heap, rss_kb, *instr = sys.argv[1:]
+instr = [int(i) for i in instr]
+med = statistics.median(instr)
+spread = (max(instr) - min(instr)) / med * 100
+t = json.load(open(path))["results"][0]
 ms = lambda s: f"{s * 1000:.2f}"
-print(f"{ms(r['mean'])} ± {ms(r['stddev'])} | {ms(r['min'])} | {ms(r['max'])} | {len(r['times'])}")
-EOF
+heap, schema_bytes = int(heap), int(schema_bytes)
+print(
+    f"| {n} | {schema_bytes / 1024:.1f} | {med / 1e6:,.1f} | {spread:.3f} % "
+    f"| {heap / 1e6:.2f} | {heap / schema_bytes:.1f}× | {int(rss_kb) / 1024:.1f} "
+    f"| {ms(t['mean'])} ± {ms(t['stddev'])} |"
 )
-    summary_rows+=("| $n | $size_kb | $row | $(awk -v k="$max_rss" 'BEGIN {printf "%.1f", k / 1024}') |")
+EOF
+)")
 done
 
 {
-    echo "# convert benchmark — $(date +%F), commit \`$commit\`"
+    echo "# convert benchmark — $(date +%F), commit \`$commit\`, environment v$TRANSF_ORM_BENCH_ENV"
     echo
-    echo "Machine: see [machine.md](machine.md). Protocol: see [benches/README.md](../../README.md)."
+    echo "Environment: see [env.md](env.md). Protocol: see [benches/README.md](../../README.md)."
     echo
-    echo "| Models | Schema (KB) | Mean ± σ (ms) | Min (ms) | Max (ms) | Runs | Max RSS (MB) |"
-    echo "|---:|---:|---:|---:|---:|---:|---:|"
+    echo "| Models | Schema (KB) | Instructions (M, median) | Instr. spread | Peak heap (MB) | Heap / schema | Max RSS (MB) | Time, mean ± σ (ms, indicative) |"
+    echo "|---:|---:|---:|---:|---:|---:|---:|---:|"
     printf '%s\n' "${summary_rows[@]}"
 } > "$out/summary.md"
 
