@@ -18,3 +18,7 @@ Closes #
 ## Acceptance Criteria
 
 - [ ]
+
+## Checklist
+
+- [ ] Diagrams and schemas in `EIP/` updated (`architecture/`, `database/` ER diagram and DBML), or not affected by this PR
