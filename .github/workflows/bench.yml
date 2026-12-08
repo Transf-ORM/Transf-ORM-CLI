@@ -28,6 +28,8 @@ jobs:
 
       - name: Run the benchmark in the reference environment
         env:
+          # On pull requests `inputs` is empty: sizes up to 500 only, to keep the
+          # job short. Run it by hand (workflow_dispatch) to include 1000.
           SIZES: ${{ inputs.sizes || '10 50 100 200 500' }}
         run: |
           bash benches/bench.sh $SIZES

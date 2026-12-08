@@ -34,8 +34,9 @@ dirty=""
 out="benches/results/$(date +%F)-$commit-env$TRANSF_ORM_BENCH_ENV"
 mkdir -p "$out" "$SCHEMA_DIR"
 
-echo "==> Building release binary"
-cargo build --release --locked --quiet
+# The binary is built by the compose service `prepare` (benches/bench.sh),
+# with network access and all CPUs: this container only measures it.
+[ -x "$BIN" ] || { echo "error: $BIN is missing, run benches/bench.sh" >&2; exit 1; }
 
 # ── Environment ─────────────────────────────────────────────────────────────
 {
