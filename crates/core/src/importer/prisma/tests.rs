@@ -858,3 +858,113 @@ fn nested_attribute_values_above_the_limit_are_a_schema_error() {
         assert_eq!(err.location().map(|l| l.line), Some(3));
     }
 }
+
+/// Implicit many-to-many relations of `table`, as `(name, junction, other table)`.
+fn m2m_of(schema: &crate::pivot::Schema, table: &str) -> Vec<(Option<String>, String, String)> {
+    schema
+        .tables
+        .iter()
+        .find(|t| t.name == table)
+        .unwrap()
+        .relations
+        .iter()
+        .filter_map(|r| match &r.kind {
+            RelationKind::ManyToMany { junction, implicit } => {
+                assert!(implicit);
+                Some((r.name.clone(), junction.table.clone(), r.to_table.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn named_implicit_many_to_many_is_kept() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id    Int    @id
+          posts Post[]
+          liked Post[] @relation("Likes")
+        }
+        model Post {
+          id       Int    @id
+          authorId Int
+          author   User   @relation(fields: [authorId], references: [id])
+          likers   User[] @relation("Likes")
+        }
+        "#,
+    )
+    .unwrap();
+    let expected = (Some("Likes".to_string()), "_Likes".to_string());
+    let user = m2m_of(&schema, "User");
+    assert_eq!(user.len(), 1);
+    assert_eq!((user[0].0.clone(), user[0].1.clone()), expected);
+    assert_eq!(user[0].2, "Post");
+    let post = m2m_of(&schema, "Post");
+    assert_eq!(post.len(), 1);
+    assert_eq!((post[0].0.clone(), post[0].1.clone()), expected);
+    assert_eq!(post[0].2, "User");
+    // The one-to-many is still there, on both sides.
+    for t in ["User", "Post"] {
+        let table = schema.tables.iter().find(|x| x.name == t).unwrap();
+        assert!(table
+            .relations
+            .iter()
+            .any(|r| matches!(r.kind, RelationKind::OneToMany)));
+    }
+}
+
+#[test]
+fn unnamed_implicit_many_to_many_keeps_default_junction_name() {
+    let schema = parse_schema(SCHEMA).unwrap();
+    assert_eq!(
+        m2m_of(&schema, "Post"),
+        [(None, "_PostToTag".to_string(), "Tag".to_string())]
+    );
+    assert_eq!(m2m_of(&schema, "Tag").len(), 1);
+}
+
+#[test]
+fn self_implicit_many_to_many_is_kept_once() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id         Int    @id
+          followedBy User[] @relation("UserFollows")
+          following  User[] @relation("UserFollows")
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        m2m_of(&schema, "User"),
+        [(
+            Some("UserFollows".to_string()),
+            "_UserFollows".to_string(),
+            "User".to_string()
+        )]
+    );
+}
+
+#[test]
+fn list_fields_with_different_relation_names_are_not_many_to_many() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model A {
+          id Int @id
+          bs B[] @relation("X")
+        }
+        model B {
+          id Int @id
+          as A[] @relation("Y")
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(m2m_of(&schema, "A").is_empty());
+    assert!(m2m_of(&schema, "B").is_empty());
+}
