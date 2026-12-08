@@ -133,17 +133,25 @@ pub enum Behavior {
 /// - **TablePerClass**: each concrete class has its own table with all inherited columns.
 /// - **ConcreteTable**: like TablePerClass, but abstract classes also have a table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "strategy", rename_all = "camelCase")]
+#[serde(
+    tag = "strategy",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Inheritance {
     SingleTable {
+        #[serde(alias = "discriminator_column")] // key written by pivot 1.0.0
         discriminator_column: String,
         /// Value in the discriminator column that identifies rows of this class.
+        #[serde(alias = "discriminator_value")] // key written by pivot 1.0.0
         discriminator_value: Option<String>,
     },
     TablePerClass {
+        #[serde(alias = "parent_table")] // key written by pivot 1.0.0
         parent_table: Option<String>,
     },
     ConcreteTable {
+        #[serde(alias = "parent_table")] // key written by pivot 1.0.0
         parent_table: Option<String>,
     },
 }

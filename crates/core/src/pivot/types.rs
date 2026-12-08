@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 /// hint only adds what the scalar cannot (length, unsigned, exact SQL type name).
 /// Without a hint, exporters fall back to a sensible default for the target database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ScalarType {
     String,
     Int,
@@ -35,6 +39,7 @@ pub enum ScalarType {
     },
     Timestamp {
         precision: u8,
+        #[serde(alias = "with_timezone")] // key written by pivot 1.0.0
         with_timezone: bool,
     },
     Json,
@@ -62,6 +67,7 @@ pub enum ScalarType {
     /// Exporters targeting a different ORM must decide how to handle this — usually
     /// by emitting a warning and carrying the raw expression through.
     Unsupported {
+        #[serde(alias = "type_name")] // key written by pivot 1.0.0
         type_name: String,
     },
 }
@@ -72,7 +78,11 @@ pub enum ScalarType {
 /// `ScalarType::String` + `DbHint::VarChar { length: Some(255) }`. Without the hint,
 /// the exporter would emit a plain `text` column and lose the length constraint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum DbHint {
     // ── String types ───────────────────────────────────────────────────────
     /// VARCHAR(n). `length: None` means `VARCHAR(MAX)` (SQL Server).
@@ -211,6 +221,7 @@ pub enum DbHint {
     // ── Catch-all ──────────────────────────────────────────────────────────
     /// Arbitrary database type expression not covered by other variants.
     Custom {
+        #[serde(alias = "type_expr")] // key written by pivot 1.0.0
         type_expr: String,
     },
 }

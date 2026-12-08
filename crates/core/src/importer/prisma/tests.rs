@@ -1165,3 +1165,33 @@ fn old_pivot_json_still_deserializes() {
         r#"{"kind":"time","precision":3}"#
     );
 }
+
+#[test]
+fn enum_variant_fields_are_camel_case_and_read_1_0_0_keys() {
+    let json = serde_json::to_string(&ScalarType::Timestamp {
+        precision: 3,
+        with_timezone: true,
+    })
+    .unwrap();
+    assert!(json.contains("\"withTimezone\""), "{json}");
+    assert!(!json.contains("with_timezone"), "{json}");
+    // Pivot 1.0.0 wrote these keys in snake_case
+    let old: ScalarType =
+        serde_json::from_str(r#"{"kind":"timestamp","precision":3,"with_timezone":true}"#).unwrap();
+    assert_eq!(old, ts(3, true));
+    let old: DbHint = serde_json::from_str(r#"{"kind":"custom","type_expr":"Foo"}"#).unwrap();
+    assert_eq!(
+        old,
+        DbHint::Custom {
+            type_expr: "Foo".to_string()
+        }
+    );
+    let old: RelationKind =
+        serde_json::from_str(r#"{"kind":"oneToOne","owner_table":"User"}"#).unwrap();
+    assert_eq!(
+        old,
+        RelationKind::OneToOne {
+            owner_table: "User".to_string()
+        }
+    );
+}
