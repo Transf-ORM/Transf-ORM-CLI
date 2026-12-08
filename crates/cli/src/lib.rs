@@ -1,6 +1,5 @@
 use clap::Subcommand;
-use transf_orm_core::config::GlobalConfig;
-use transf_orm_core::registry;
+use transf_orm_core::api::{self, GlobalConfig};
 
 mod repl;
 mod ui;
@@ -63,7 +62,7 @@ pub fn run(config: &GlobalConfig, command: Option<Command>) {
     match command {
         Some(command) => {
             if let Err(message) = execute(config, command, &mut StdConsole) {
-                eprintln!("error: {message}");
+                eprintln!("{message}");
                 std::process::exit(1);
             }
         }
@@ -96,13 +95,13 @@ fn execute(
 /// one, is found.
 fn detected_schema() -> Result<std::path::PathBuf, String> {
     let cwd = std::env::current_dir()
-        .map_err(|e| format!("could not read the current directory: {e}"))?;
-    let mut detected = registry::detect_in_dir(&cwd);
+        .map_err(|e| format!("error: could not read the current directory: {e}"))?;
+    let mut detected = api::detect_in_dir(&cwd);
     match detected.len() {
-        0 => Err("no schema file found in the current directory; pass its path".to_owned()),
+        0 => Err("error: no schema file found in the current directory; pass its path".to_owned()),
         1 => Ok(detected.remove(0).path),
         n => Err(format!(
-            "{n} schema files found, pass the one to use:\n{}",
+            "error: {n} schema files found, pass the one to use:\n{}",
             detected
                 .iter()
                 .map(|schema| format!("  {}", schema.path.display()))
@@ -143,10 +142,10 @@ fn run_convert(
             console,
             format!("Using ORM forced by --from: {name}"),
         );
-        registry::find_by_name(&name).ok_or_else(|| {
+        api::find(&name).ok_or_else(|| {
             format!(
-                "unknown ORM '{name}'. Valid options: {}",
-                registry::names().join(", ")
+                "error: unknown ORM '{name}'. Valid options: {}",
+                api::orm_names().join(", ")
             )
         })?
     } else {
@@ -155,35 +154,37 @@ fn run_convert(
             console,
             format!("Detecting ORM format for {path_str}"),
         );
-        let detected = registry::detect(&path_str)
-            .ok_or_else(|| format!("could not detect ORM format for '{path_str}'\n{use_from}"))?;
+        let detected = api::detect(&path).ok_or_else(|| {
+            format!("error: could not detect ORM format for '{path_str}'\n{use_from}")
+        })?;
 
         if !detected.certain && !console.confirm(&format!("Detected: {}", detected.display_name)) {
-            return Err(format!("ORM detection not confirmed\n{use_from}"));
+            return Err(format!("error: ORM detection not confirmed\n{use_from}"));
         }
 
         detected
     };
     step(config, console, format!("Source ORM: {}", orm.display_name));
 
-    let make_importer = orm
-        .make_importer
-        .ok_or_else(|| format!("{} does not support importing", orm.display_name))?;
-
     step(config, console, format!("Reading {path_str}"));
-    let content =
-        std::fs::read_to_string(&path).map_err(|e| format!("could not read {path_str}: {e}"))?;
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("error: could not read {path_str}: {e}"))?;
 
-    tracing::debug!(path = %path_str, bytes = content.len(), "read schema file");
+    tracing::debug!(
+        path = %path_str,
+        bytes = content.len(),
+        "read schema file"
+    );
 
     step(
         config,
         console,
         format!("Importing schema with the {} importer", orm.display_name),
     );
-    let schema = make_importer()
-        .import(&content)
-        .map_err(|e| e.to_string())?;
+    let schema = api::import(&content, orm.name).map_err(|e| match e {
+        api::ApiError::Import(e) => e.with_path(path_str.as_ref()).to_string(),
+        e => format!("error: {e}"),
+    })?;
     step(
         config,
         console,
@@ -196,9 +197,7 @@ fn run_convert(
     );
 
     step(config, console, "Writing canonical JSON pivot to stdout");
-    let json = schema
-        .to_canonical_json()
-        .map_err(|e| format!("could not serialize the pivot to JSON: {e}"))?;
+    let json = api::export(&schema, "pivot").map_err(|e| format!("error: {e}"))?;
     console.out(&json);
     Ok(())
 }

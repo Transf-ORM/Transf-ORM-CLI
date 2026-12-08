@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -83,23 +84,63 @@ fn fixtures() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
 }
 
+/// A new temporary directory holding only a copy of `verbose.prisma`: a
+/// project with a single schema, unlike `fixtures()`. Removed when dropped.
+struct Project(std::path::PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("transf-orm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            fixtures().join("verbose.prisma"),
+            dir.join("verbose.prisma"),
+        )
+        .unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn no_argument_runs_interactive_cli() {
-    let output = run_interactive(&[], fixtures(), "/exit\n");
+    let output = run_interactive(
+        &[],
+        Project::new("no-argument-runs-interactive-cli").path(),
+        "/exit\n",
+    );
     assert!(output.status.success());
     assert!(stdout(&output).contains("interactive mode"));
 }
 
 #[test]
 fn cli_flag_runs_interactive_cli() {
-    let output = run_interactive(&["--cli"], fixtures(), "/exit\n");
+    let output = run_interactive(
+        &["--cli"],
+        Project::new("cli-flag-runs-interactive-cli").path(),
+        "/exit\n",
+    );
     assert!(output.status.success());
     assert!(stdout(&output).contains("interactive mode"));
 }
 
 #[test]
 fn interactive_prints_detected_orm() {
-    let output = run_interactive(&[], fixtures(), "");
+    let output = run_interactive(
+        &[],
+        Project::new("interactive-prints-detected-orm").path(),
+        "",
+    );
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("Detected ORM: Prisma (verbose.prisma)"));
 }
@@ -116,7 +157,11 @@ fn interactive_without_schema_prints_no_orm() {
 
 #[test]
 fn interactive_help_lists_commands() {
-    let output = run_interactive(&[], fixtures(), "/help\n/exit\n");
+    let output = run_interactive(
+        &[],
+        Project::new("interactive-help-lists-commands").path(),
+        "/help\n/exit\n",
+    );
     assert!(output.status.success());
     let out = stdout(&output);
     for expected in ["/help", "/exit", "convert"] {
@@ -126,7 +171,11 @@ fn interactive_help_lists_commands() {
 
 #[test]
 fn interactive_exit_stops_reading() {
-    let output = run_interactive(&[], fixtures(), "/exit\n/nope\n");
+    let output = run_interactive(
+        &[],
+        Project::new("interactive-exit-stops-reading").path(),
+        "/exit\n/nope\n",
+    );
     assert!(output.status.success());
     assert_eq!(stderr(&output), "");
 }
@@ -135,7 +184,7 @@ fn interactive_exit_stops_reading() {
 fn interactive_errors_keep_the_session_open() {
     let output = run_interactive(
         &[],
-        fixtures(),
+        Project::new("interactive-errors-keep-the-session-open").path(),
         "nope\n/nope\nconvert missing.prisma\nconvert verbose.prisma\n",
     );
     assert!(output.status.success());
@@ -201,7 +250,11 @@ fn convert_without_path_needs_exactly_one_schema() {
 
 #[test]
 fn interactive_convert_without_path_uses_the_detected_schema() {
-    let output = run_interactive(&[], fixtures(), "convert\n");
+    let output = run_interactive(
+        &[],
+        Project::new("interactive-convert-without-path-uses-the-detected-schema").path(),
+        "convert\n",
+    );
     assert!(output.status.success());
     assert!(stderr(&output).contains("Using detected schema: verbose.prisma"));
     assert!(stdout(&output).contains("\"pivotVersion\""));
@@ -222,10 +275,81 @@ fn cli_mode_runs_commands() {
 }
 
 #[test]
-fn serveur_flag_starts_server() {
-    let output = run(&["--serveur", "--port", "0", "--debug", "info"]);
-    assert!(output.status.success());
-    assert!(stderr(&output).contains("Starting transf-orm server on port 0"));
+fn serveur_flag_serves_health() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_transf-orm"))
+        .args(["--serveur", "--port", "0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the transf-orm binary");
+
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("Listening on http://")
+        .unwrap_or_else(|| panic!("unexpected startup line: {line}"))
+        .to_owned();
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with(r#"{"status":"ok"}"#), "{response}");
+}
+
+#[test]
+fn serveur_host_prints_public_url() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_transf-orm"))
+        .args([
+            "--serveur",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--host",
+            "api.example.test",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the transf-orm binary");
+
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let listening = lines.next().unwrap().unwrap();
+    let public = lines.next().unwrap().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let port = listening
+        .strip_prefix("Listening on http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("unexpected startup line: {listening}"));
+    assert_eq!(
+        public,
+        format!("Public URL: http://api.example.test:{port}")
+    );
+}
+
+#[test]
+fn invalid_ip_exits_with_2() {
+    let output = run(&["--serveur", "--ip", "not-an-ip"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--ip"));
+}
+
+#[test]
+fn serveur_port_in_use_exits_with_1() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let output = run(&["--serveur", "--port", &port]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("could not start the server"));
 }
 
 #[test]
@@ -248,6 +372,8 @@ fn conflicting_modes_exit_with_2() {
         Some(2)
     );
     assert_eq!(run(&["--port", "0"]).status.code(), Some(2));
+    assert_eq!(run(&["--ip", "127.0.0.1"]).status.code(), Some(2));
+    assert_eq!(run(&["--host", "example.test"]).status.code(), Some(2));
 }
 
 #[test]
@@ -280,6 +406,28 @@ fn verbose_keeps_stdout_unchanged() {
     let verbose = run_in_crate(&["--verbose", "convert", VERBOSE_SCHEMA]);
     assert_eq!(stdout(&plain), stdout(&verbose));
     assert!(stdout(&verbose).trim_start().starts_with('{'));
+}
+
+#[test]
+fn parse_error_points_at_offending_line() {
+    let output = run_in_crate(&[
+        "convert",
+        "--from",
+        "prisma",
+        "tests/fixtures/broken.prisma",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        "\
+parse error: expected a field type, found `}`
+ --> tests/fixtures/broken.prisma:7:8
+  |
+7 |   email
+  |        ^
+"
+    );
 }
 
 #[test]
@@ -316,4 +464,57 @@ fn debug_error_hides_lower_levels() {
     let output = run_in_crate(&["--debug", "error", "convert", VERBOSE_SCHEMA]);
     assert!(output.status.success());
     assert_eq!(stderr(&output), "");
+}
+
+/// Writes a schema whose `@default` is nested `depth` times with `open` /
+/// `close`, and runs `convert` on it.
+fn convert_nested_default(name: &str, depth: usize, open: &str, close: &str) -> Output {
+    let path = std::env::temp_dir().join(format!(
+        "transf-orm-{name}-{depth}-{}.prisma",
+        std::process::id()
+    ));
+    let schema = format!(
+        "model A {{\n  id Int @id\n  x  Int @default({}1{})\n}}\n",
+        open.repeat(depth),
+        close.repeat(depth)
+    );
+    std::fs::write(&path, schema).expect("failed to write the schema");
+    let output = run(&["convert", "--from", "prisma", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).ok();
+    output
+}
+
+/// #210: 10,000 nested lists or calls used to overflow the stack and abort
+/// (exit 134). Depending on the build, pest's own stack guard or the depth
+/// limit of the importer stops first; either way the error is clean.
+#[test]
+fn deeply_nested_attribute_values_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 10_000, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert_eq!(stdout(&output), "");
+        assert!(
+            err.starts_with("schema error: attribute value nested too deeply")
+                || err.starts_with("parse error: stack limit reached"),
+            "{name}: {err}"
+        );
+    }
+}
+
+/// Just above the limit, pest parses the value and the importer rejects it.
+#[test]
+fn attribute_values_above_the_depth_limit_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 129, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.starts_with(
+                "schema error: attribute value nested too deeply \
+                 (more than 128 levels of lists or function calls)"
+            ),
+            "{name}: {err}"
+        );
+    }
 }

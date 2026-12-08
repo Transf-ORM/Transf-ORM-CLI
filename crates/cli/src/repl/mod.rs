@@ -8,8 +8,7 @@ use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
-use transf_orm_core::config::GlobalConfig;
-use transf_orm_core::registry::{self, DetectedSchema};
+use transf_orm_core::api::{self, DetectedSchema, GlobalConfig};
 
 use crate::ui::Panel;
 use crate::{execute, Command, Console, StdConsole};
@@ -48,7 +47,7 @@ struct Startup {
 impl Startup {
     fn detect() -> Self {
         let cwd = std::env::current_dir().unwrap_or_default();
-        let detected = registry::detect_in_dir(&cwd);
+        let detected = api::detect_in_dir(&cwd);
         Self { cwd, detected }
     }
 
@@ -184,7 +183,7 @@ fn handle_line(config: &GlobalConfig, line: &str, console: &mut dyn Console) -> 
         }
         Ok(Line { command }) => {
             if let Err(message) = execute(config, command, console) {
-                console.err(&format!("error: {message}"));
+                console.err(&message);
             }
         }
     }

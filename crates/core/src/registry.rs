@@ -77,15 +77,6 @@ pub struct DetectedSchema {
 ///
 /// The files found, sorted by path; empty when no ORM is detected.
 /// Unreadable directories are skipped.
-///
-/// # Examples
-///
-/// ```
-/// let found = transf_orm_core::registry::detect_in_dir(std::path::Path::new("."));
-/// for schema in found {
-///     println!("{}: {}", schema.orm.display_name, schema.path.display());
-/// }
-/// ```
 pub fn detect_in_dir(dir: &Path) -> Vec<DetectedSchema> {
     let mut found = Vec::new();
     collect_schemas(dir, Path::new(""), 0, &mut found);

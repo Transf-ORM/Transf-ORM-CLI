@@ -1,0 +1,40 @@
+--------------------------------------------------------------------------------
+Profile data file 'benches/results/2026-12-01-31f19ce-env1/profile/callgrind-200.out' (creator: callgrind-3.24.0)
+--------------------------------------------------------------------------------
+I1 cache: 
+D1 cache: 
+LL cache: 
+Timerange: Basic block 0 - 42059836
+Trigger: Program termination
+Profiled target:  /cache/target-profile/release/transf-orm convert --from prisma /tmp/schemas/models-200.prisma (PID 31, part 1)
+Events recorded:  Ir
+Events shown:     Ir
+Event sort order: Ir
+Thresholds:       0.5
+Include dirs:     
+User annotated:   
+Auto-annotation:  off
+
+--------------------------------------------------------------------------------
+Ir                   
+--------------------------------------------------------------------------------
+193,006,011 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                    file:function
+--------------------------------------------------------------------------------
+193,006,011 (100.0%)  ???:0x000000000001d300 [/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2]
+192,699,048 (99.84%)  ???:(below main) [/cache/target-profile/release/transf-orm]
+192,699,037 (99.84%)  ./csu/../csu/libc-start.c:__libc_start_main@@GLIBC_2.34 [/usr/lib/x86_64-linux-gnu/libc.so.6]
+192,698,861 (99.84%)  ./csu/../sysdeps/nptl/libc_start_call_main.h:(below main) [/usr/lib/x86_64-linux-gnu/libc.so.6]
+192,696,909 (99.84%)  ???:main [/cache/target-profile/release/transf-orm]
+192,696,897 (99.84%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/rt.rs:std::rt::lang_start_internal [/cache/target-profile/release/transf-orm]
+192,586,410 (99.78%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/ops/function.rs:std::rt::lang_start_internal
+192,586,409 (99.78%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/rt.rs:std::rt::lang_start::<()>::{closure#0} [/cache/target-profile/release/transf-orm]
+192,586,403 (99.78%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/backtrace.rs:std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()> [/cache/target-profile/release/transf-orm]
+192,586,400 (99.78%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/ops/function.rs:std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
+192,586,399 (99.78%)  /src/crates/transf-orm/src/main.rs:transf_orm::main
+192,399,531 (99.69%)  crates/transf-orm/src/main.rs:transf_orm::main [/cache/target-profile/release/transf-orm]
+192,387,991 (99.68%)  /src/crates/cli/src/lib.rs:transf_orm_cli::run
+186,998,069 (96.89%)  crates/cli/src/lib.rs:transf_orm_cli::run [/cache/target-profile/release/transf-orm]
+

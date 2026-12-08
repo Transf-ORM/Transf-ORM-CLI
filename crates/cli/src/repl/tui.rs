@@ -23,7 +23,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget};
 use ratatui::{DefaultTerminal, Frame};
-use transf_orm_core::config::GlobalConfig;
+use transf_orm_core::api::GlobalConfig;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::editor::{Action, Editor, MenuItem};
