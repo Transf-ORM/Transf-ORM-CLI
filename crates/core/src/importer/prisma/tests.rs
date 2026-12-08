@@ -500,6 +500,8 @@ fn parse_full_test_schema() {
         .find(|i| i.columns.iter().any(|c| c.column == "createdAt"))
         .unwrap();
     assert_eq!(user_idx.columns[0].sort, SortDirection::Desc);
+    // @@index(map: ...) keeps the SQL name (#234)
+    assert_eq!(user_idx.name.as_deref(), Some("idx_users_created_at"));
     // @db.Decimal(12, 2) on User.balance
     let balance = user.columns.iter().find(|c| c.name == "balance").unwrap();
     assert_eq!(
@@ -857,4 +859,96 @@ fn nested_attribute_values_above_the_limit_are_a_schema_error() {
         );
         assert_eq!(err.location().map(|l| l.line), Some(3));
     }
+}
+
+// ── Index names and arguments (#234) ────────────────────────────────────────
+
+/// Parse a model `M` with the given body under the given provider and return its indexes.
+fn indexes(provider: &str, body: &str) -> Vec<crate::pivot::table::Index> {
+    let input = format!(
+        "datasource db {{ provider = \"{provider}\" url = env(\"DATABASE_URL\") }}\nmodel M {{\n  id Int @id\n{body}\n}}\n"
+    );
+    parse_schema(&input).unwrap().tables[0].indexes.clone()
+}
+
+#[test]
+fn index_name_comes_from_map() {
+    let idx = indexes("postgresql", "a Int\n@@index([a], map: \"idx_a\")");
+    assert_eq!(idx[0].name.as_deref(), Some("idx_a"));
+}
+
+#[test]
+fn index_name_falls_back_to_name_and_map_wins() {
+    let idx = indexes("postgresql", "a Int\n@@index([a], name: \"old_a\")");
+    assert_eq!(idx[0].name.as_deref(), Some("old_a"));
+    let idx = indexes(
+        "postgresql",
+        "a Int\n@@index([a], name: \"old_a\", map: \"idx_a\")",
+    );
+    assert_eq!(idx[0].name.as_deref(), Some("idx_a"));
+    let idx = indexes("postgresql", "a Int\n@@index([a])");
+    assert_eq!(idx[0].name, None);
+}
+
+#[test]
+fn fulltext_name_comes_from_map() {
+    let idx = indexes(
+        "mysql",
+        "title String\nbody String\n@@fulltext([title, body], map: \"ft_idx\")",
+    );
+    assert_eq!(idx[0].name.as_deref(), Some("ft_idx"));
+}
+
+#[test]
+fn index_column_prefix_length() {
+    let idx = indexes(
+        "mysql",
+        "title String\n@@index([title(length: 10, sort: Desc)])",
+    );
+    assert_eq!(idx[0].columns[0].length, Some(10));
+    assert_eq!(idx[0].columns[0].sort, SortDirection::Desc);
+}
+
+#[test]
+fn index_column_operator_class() {
+    let idx = indexes(
+        "postgresql",
+        "data Json\nname String\nn Int\n@@index([data(ops: JsonbPathOps)], type: Gin)\n@@index([name(ops: raw(\"gin_trgm_ops\"))], type: Gin)\n@@index([n(ops: Int4MinMaxMultiOps)], type: Brin)",
+    );
+    assert_eq!(idx[0].columns[0].ops.as_deref(), Some("jsonb_path_ops"));
+    assert_eq!(idx[1].columns[0].ops.as_deref(), Some("gin_trgm_ops"));
+    assert_eq!(
+        idx[2].columns[0].ops.as_deref(),
+        Some("int4_minmax_multi_ops")
+    );
+}
+
+#[test]
+fn index_clustered() {
+    let idx = indexes(
+        "sqlserver",
+        "a Int\nb Int\n@@index([a], clustered: true)\n@@index([b])",
+    );
+    assert!(idx[0].clustered);
+    assert!(!idx[1].clustered);
+}
+
+#[test]
+fn old_index_json_still_deserializes() {
+    use crate::pivot::table::{Index, IndexColumn};
+    let json = r#"{"name":"idx","columns":[{"column":"a","sort":"asc","nulls":null}],"unique":false,"partial":null,"indexType":null,"include":[]}"#;
+    let idx: Index = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        idx.columns[0],
+        IndexColumn {
+            column: "a".to_string(),
+            sort: SortDirection::Asc,
+            nulls: None,
+            length: None,
+            ops: None,
+        }
+    );
+    assert!(!idx.clustered);
+    // Defaults are not serialized: an unchanged index keeps the same JSON
+    assert_eq!(serde_json::to_string(&idx).unwrap(), json);
 }

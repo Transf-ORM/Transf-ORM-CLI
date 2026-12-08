@@ -333,19 +333,20 @@ fn build_scalar_table(
                 .and_then(|v| v.as_ident())
                 .map(mappers::map_index_type);
             Some(Index {
-                name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+                name: mappers::index_name(a),
                 columns: mappers::extract_index_columns(cols_val),
                 unique: false,
                 partial: None,
                 index_type,
                 include: Vec::new(),
+                clustered: mappers::index_clustered(a),
             })
         })
         .collect();
     for a in raw.block_attrs_all("fulltext") {
         let cols_val = a.named("fields").or_else(|| a.positional(0));
         indexes.push(Index {
-            name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+            name: mappers::index_name(a),
             columns: cols_val
                 .map(mappers::extract_index_columns)
                 .unwrap_or_default(),
@@ -355,6 +356,7 @@ fn build_scalar_table(
                 name: "fulltext".to_string(),
             }),
             include: Vec::new(),
+            clustered: mappers::index_clustered(a),
         });
     }
     let mut metadata = OrmMetadata {

@@ -34,37 +34,81 @@ pub(super) fn extract_columns_from_attr(attr: &RawAttr) -> Vec<String> {
 /// Parse an index column descriptor from a Prisma attribute value.
 ///
 /// Handles both a plain identifier (`email`) and a function-call form
-/// (`email(sort: Desc)`) produced by `@@index([email(sort: Desc)])`.
+/// (`email(sort: Desc, length: 10, ops: JsonbPathOps)`) produced by
+/// `@@index([email(sort: Desc)])`.
 pub(super) fn extract_one_index_col(v: &RawValue) -> IndexColumn {
+    let plain = |column: &str| IndexColumn {
+        column: column.to_string(),
+        sort: SortDirection::Asc,
+        nulls: None,
+        length: None,
+        ops: None,
+    };
     match v {
-        RawValue::Ident(name) => IndexColumn {
-            column: name.clone(),
-            sort: SortDirection::Asc,
-            nulls: None,
-        },
+        RawValue::Ident(name) => plain(name),
         RawValue::Call(name, args) => {
-            let sort = args
-                .iter()
-                .find_map(|a| match a {
-                    RawArg::Named(k, v) if k == "sort" => v.as_ident().map(|s| match s {
-                        "Desc" => SortDirection::Desc,
-                        _ => SortDirection::Asc,
-                    }),
+            let named = |key: &str| {
+                args.iter().find_map(|a| match a {
+                    RawArg::Named(k, v) if k == key => Some(v),
                     _ => None,
                 })
-                .unwrap_or(SortDirection::Asc);
+            };
+            let sort = match named("sort").and_then(RawValue::as_ident) {
+                Some("Desc") => SortDirection::Desc,
+                _ => SortDirection::Asc,
+            };
             IndexColumn {
-                column: name.clone(),
                 sort,
-                nulls: None,
+                length: named("length").and_then(RawValue::as_int).map(|n| n as u32),
+                ops: named("ops").and_then(map_index_ops),
+                ..plain(name)
             }
         }
-        _ => IndexColumn {
-            column: String::new(),
-            sort: SortDirection::Asc,
-            nulls: None,
-        },
+        _ => plain(""),
     }
+}
+
+/// SQL operator class of a Prisma `ops:` argument.
+///
+/// `raw("gin_trgm_ops")` is kept verbatim. A Prisma identifier is converted to its
+/// SQL name: `JsonbPathOps` → `jsonb_path_ops`, `Int4MinMaxMultiOps` →
+/// `int4_minmax_multi_ops` (digits stay attached, `MinMax` is one word in SQL).
+pub(super) fn map_index_ops(v: &RawValue) -> Option<String> {
+    match v {
+        RawValue::Ident(id) => {
+            let mut sql = String::new();
+            for (i, c) in id.chars().enumerate() {
+                if c.is_ascii_uppercase() {
+                    if i > 0 {
+                        sql.push('_');
+                    }
+                    sql.push(c.to_ascii_lowercase());
+                } else {
+                    sql.push(c);
+                }
+            }
+            Some(sql.replace("min_max", "minmax"))
+        }
+        RawValue::Call(name, args) if name == "raw" => args.iter().find_map(|a| match a {
+            RawArg::Positional(v) => v.as_str().map(String::from),
+            _ => None,
+        }),
+        RawValue::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// SQL name of an `@@index` / `@@fulltext`: `map:` (Prisma 3+), falling back to
+/// `name:` used by older schemas.
+pub(super) fn index_name(attr: &RawAttr) -> Option<String> {
+    attr.named("map")
+        .or_else(|| attr.named("name"))
+        .and_then(|v| v.as_str().map(String::from))
+}
+
+/// `clustered: true` on an index attribute (SQL Server).
+pub(super) fn index_clustered(attr: &RawAttr) -> bool {
+    attr.named("clustered").and_then(RawValue::as_ident) == Some("true")
 }
 
 pub(super) fn extract_index_columns(v: &RawValue) -> Vec<IndexColumn> {
