@@ -674,6 +674,154 @@ fn string_escape_sequences_in_map_and_default() {
     assert_eq!(col.db_name.as_deref(), Some("post_label"));
 }
 
+/// Kinds of the relations of `table` towards `other`, by relation name.
+fn relation_kinds<'a>(
+    schema: &'a crate::pivot::Schema,
+    table: &str,
+    other: &str,
+) -> Vec<(Option<&'a str>, &'a RelationKind)> {
+    schema
+        .tables
+        .iter()
+        .find(|t| t.name == table)
+        .unwrap()
+        .relations
+        .iter()
+        .filter(|r| r.from_table == other || r.to_table == other)
+        .map(|r| (r.name.as_deref(), &r.kind))
+        .collect()
+}
+
+#[test]
+fn one_to_many_has_the_same_kind_on_both_sides() {
+    let input = r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id    Int    @id
+          posts Post[]
+        }
+        model Post {
+          id       Int  @id
+          authorId Int
+          author   User @relation(fields: [authorId], references: [id])
+        }
+    "#;
+    let schema = parse_schema(input).unwrap();
+    for (table, other) in [("User", "Post"), ("Post", "User")] {
+        assert_eq!(
+            relation_kinds(&schema, table, other),
+            vec![(None, &RelationKind::OneToMany)],
+            "{table} → {other}"
+        );
+    }
+}
+
+#[test]
+fn one_to_one_has_the_same_kind_on_both_sides() {
+    let input = r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id      Int      @id
+          profile Profile?
+        }
+        model Profile {
+          id     Int  @id
+          userId Int  @unique
+          user   User @relation(fields: [userId], references: [id])
+        }
+    "#;
+    let schema = parse_schema(input).unwrap();
+    let one_to_one = RelationKind::OneToOne {
+        owner_table: "Profile".to_string(),
+    };
+    for (table, other) in [("User", "Profile"), ("Profile", "User")] {
+        assert_eq!(
+            relation_kinds(&schema, table, other),
+            vec![(None, &one_to_one)],
+            "{table} → {other}"
+        );
+    }
+}
+
+#[test]
+fn named_relations_between_the_same_models_keep_their_own_kind() {
+    let input = r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id          Int     @id
+          posts       Post[]  @relation("Written")
+          pinnedPost  Post?   @relation("Pinned")
+        }
+        model Post {
+          id       Int   @id
+          authorId Int
+          pinnerId Int?  @unique
+          author   User  @relation("Written", fields: [authorId], references: [id])
+          pinner   User? @relation("Pinned",  fields: [pinnerId], references: [id])
+        }
+    "#;
+    let schema = parse_schema(input).unwrap();
+    let pinned = RelationKind::OneToOne {
+        owner_table: "Post".to_string(),
+    };
+    for (table, other) in [("User", "Post"), ("Post", "User")] {
+        let mut kinds = relation_kinds(&schema, table, other);
+        kinds.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            kinds,
+            vec![
+                (Some("Pinned"), &pinned),
+                (Some("Written"), &RelationKind::OneToMany)
+            ],
+            "{table} → {other}"
+        );
+    }
+}
+
+#[test]
+fn self_relation_is_one_to_many() {
+    let input = r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model Comment {
+          id       Int       @id
+          parentId Int?
+          parent   Comment?  @relation("Replies", fields: [parentId], references: [id])
+          replies  Comment[] @relation("Replies")
+        }
+    "#;
+    let schema = parse_schema(input).unwrap();
+    assert_eq!(
+        relation_kinds(&schema, "Comment", "Comment"),
+        vec![(Some("Replies"), &RelationKind::OneToMany)]
+    );
+}
+
+#[test]
+fn test_prisma_relation_kinds() {
+    let schema = parse_schema(include_str!("../../../../../test.prisma")).unwrap();
+    let profile = RelationKind::OneToOne {
+        owner_table: "Profile".to_string(),
+    };
+    for table in &schema.tables {
+        for r in &table.relations {
+            let expected_one_to_one = (r.from_table == "User" && r.to_table == "Profile")
+                || (r.from_table == "Profile" && r.to_table == "User");
+            match &r.kind {
+                RelationKind::ManyToMany { .. } => {}
+                kind if expected_one_to_one => assert_eq!(kind, &profile),
+                kind => assert_eq!(
+                    kind,
+                    &RelationKind::OneToMany,
+                    "{}: {} → {}",
+                    table.name,
+                    r.from_table,
+                    r.to_table
+                ),
+            }
+        }
+    }
+}
+
 /// A model whose `@default` holds a value nested in `depth` lists or calls.
 fn nested_default_schema(depth: usize, open: &str, close: &str) -> String {
     format!(
