@@ -272,3 +272,56 @@ fn debug_error_hides_lower_levels() {
     assert!(output.status.success());
     assert_eq!(stderr(&output), "");
 }
+
+/// Writes a schema whose `@default` is nested `depth` times with `open` /
+/// `close`, and runs `convert` on it.
+fn convert_nested_default(name: &str, depth: usize, open: &str, close: &str) -> Output {
+    let path = std::env::temp_dir().join(format!(
+        "transf-orm-{name}-{depth}-{}.prisma",
+        std::process::id()
+    ));
+    let schema = format!(
+        "model A {{\n  id Int @id\n  x  Int @default({}1{})\n}}\n",
+        open.repeat(depth),
+        close.repeat(depth)
+    );
+    std::fs::write(&path, schema).expect("failed to write the schema");
+    let output = run(&["convert", "--from", "prisma", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).ok();
+    output
+}
+
+/// #210: 10,000 nested lists or calls used to overflow the stack and abort
+/// (exit 134). Depending on the build, pest's own stack guard or the depth
+/// limit of the importer stops first; either way the error is clean.
+#[test]
+fn deeply_nested_attribute_values_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 10_000, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert_eq!(stdout(&output), "");
+        assert!(
+            err.starts_with("schema error: attribute value nested too deeply")
+                || err.starts_with("parse error: stack limit reached"),
+            "{name}: {err}"
+        );
+    }
+}
+
+/// Just above the limit, pest parses the value and the importer rejects it.
+#[test]
+fn attribute_values_above_the_depth_limit_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 129, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.starts_with(
+                "schema error: attribute value nested too deeply \
+                 (more than 128 levels of lists or function calls)"
+            ),
+            "{name}: {err}"
+        );
+    }
+}

@@ -1,3 +1,5 @@
+pub mod db;
+
 use std::any::Any;
 use std::future::Future;
 use std::io;
@@ -11,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
-use transf_orm_core::config::GlobalConfig;
+use transf_orm_core::api::GlobalConfig;
 
 mod error;
 
