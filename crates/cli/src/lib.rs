@@ -41,6 +41,7 @@ pub enum Command {
     Convert {
         /// Path to the schema file; defaults to the schema detected in the
         /// current directory
+        #[arg(value_hint = clap::ValueHint::FilePath)]
         path: Option<std::path::PathBuf>,
 
         /// Force the source ORM format (skips detection and confirmation)

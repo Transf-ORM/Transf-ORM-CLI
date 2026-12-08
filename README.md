@@ -16,7 +16,7 @@ A powerful command-line tool for transforming and managing ORM schemas with ease
 | ✅ | **ORM auto-detection** | Source ORM detected from the file extension, or forced with `--from` |
 | ✅ | **Execution modes** | A single binary with two modes: CLI (default, `--cli`) and server (`--serveur`) |
 | 🚧 | **Global flags** | `--verbose` (progress steps) and `--debug <LEVEL>` (internal logs) work; `--perf`, `--tts` and `--daltonien` are accepted but have no effect yet |
-| 🚧 | **Interactive CLI** | `transf-orm` opens a full-screen terminal interface that shows the ORM detected in the current directory, with a `/` command menu and command history; `transform`, `history` and `revert` are planned |
+| 🚧 | **Interactive CLI** | `transf-orm` opens a full-screen terminal interface that shows the ORM detected in the current directory, with a `/` command menu, argument completion (what each argument expects, schema paths, options and ORM names, Tab to complete) and command history; `transform`, `history` and `revert` are planned |
 | 🚧 | **HTTP server** | `--serveur` starts an axum server (`--ip`, `--port`, `--host`) exposing `GET /health`, with JSON errors and request logging; the REST API is planned |
 | 🚧 | **Drizzle import** | Drizzle schema parsing into the pivot |
 | 📋 | **ORM export** | Pivot → Prisma, Drizzle, then TypeORM and other SQL ORMs |
@@ -80,7 +80,7 @@ The binary runs in one of two modes:
 
 ```bash
 # Open the interactive mode in the current directory: shows the detected ORM,
-# then type commands (`convert` uses the detected schema), `/` for the menu, `/exit` to quit
+# then type commands (`convert` uses the detected schema), `/` for the menu, Tab to complete arguments, `/exit` to quit
 transf-orm
 
 # Display help (modes, global flags and commands)

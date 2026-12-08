@@ -4,8 +4,10 @@
 //! showed is hidden while it runs and comes back untouched on exit, with no
 //! trace of the session. The screen holds the conversation (the welcome box,
 //! then each command and its output), which scrolls, and at the bottom the
-//! input box with the command menu or the status line, or the interactive
-//! box ([`Panel`]) a command opened, such as `/help`.
+//! input box with the completion menu or the status line, or the interactive
+//! box ([`Panel`]) a command opened, such as `/help`. After a command, the
+//! input box shows in grey the arguments it still accepts, and the status
+//! line what the argument being typed is for.
 //!
 //! Commands write into the conversation through a [`Console`]: printing to
 //! stdout directly would corrupt the screen.
@@ -26,7 +28,8 @@ use ratatui::{DefaultTerminal, Frame};
 use transf_orm_core::api::GlobalConfig;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::editor::{Action, Editor, MenuItem};
+use super::complete::{Completer, Completion, Suggestion};
+use super::editor::{Action, Editor};
 use super::{handle_line, Flow, Startup};
 use crate::ui::theme::{ACCENT, ERROR};
 use crate::ui::{self, Panel, PanelEvent};
@@ -48,12 +51,12 @@ const WHEEL_LINES: usize = 3;
 pub(super) fn run(
     config: &GlobalConfig,
     startup: &Startup,
-    items: Vec<MenuItem>,
+    completer: Completer,
 ) -> io::Result<()> {
     // Raw mode + alternate screen, with a panic hook that restores them.
     let mut terminal = ratatui::try_init()?;
     let _screen = Screen::enable()?;
-    App::new(startup, items).run(config, &mut terminal)
+    App::new(startup, completer).run(config, &mut terminal)
 }
 
 /// Mouse wheel and bracketed paste for the session; on drop, restores the
@@ -80,7 +83,7 @@ struct App {
     /// One block of lines per submitted command: its echo, then its output.
     conversation: Vec<Vec<Line<'static>>>,
     status: String,
-    items: Vec<MenuItem>,
+    completer: Completer,
     history: Vec<String>,
     editor: Editor,
     /// Interactive box opened by a command; it gets the keys while open.
@@ -93,7 +96,7 @@ struct App {
 }
 
 impl App {
-    fn new(startup: &Startup, items: Vec<MenuItem>) -> Self {
+    fn new(startup: &Startup, completer: Completer) -> Self {
         let status = match startup.detected.first() {
             Some(first) => format!("{} detected", first.orm.display_name),
             None => "no ORM detected".to_owned(),
@@ -102,7 +105,7 @@ impl App {
             banner: banner(startup),
             conversation: Vec::new(),
             status,
-            items,
+            completer,
             history: Vec::new(),
             editor: Editor::default(),
             panel: None,
@@ -126,7 +129,7 @@ impl App {
                             continue;
                         }
                         _ if self.panel.is_some() => self.handle_panel_key(config, key),
-                        _ => match self.editor.handle_key(key, &self.items, &self.history) {
+                        _ => match self.editor.handle_key(key, &self.completer, &self.history) {
                             Action::Redraw => continue,
                             Action::Exit => false,
                             Action::Submit(line) => self.submit(config, line),
@@ -232,15 +235,10 @@ impl App {
     fn render(&mut self, frame: &mut Frame) {
         // The bottom holds the open panel, or the input box with the menu or
         // status line below it.
+        let completion = self.editor.completion(&self.completer);
         let bottom = match &self.panel {
             Some(panel) => ui::height(panel.as_ref(), frame.area().height / 2),
-            None => {
-                3 + self
-                    .editor
-                    .suggestions(&self.items)
-                    .len()
-                    .clamp(1, MENU_ROWS) as u16
-            }
+            None => 3 + completion.suggestions.len().clamp(1, MENU_ROWS) as u16,
         };
         let [conversation, _gap, bottom] = Layout::vertical([
             Constraint::Min(0),
@@ -258,12 +256,11 @@ impl App {
 
         let [input, below] =
             Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(bottom);
-        self.render_input(frame, input);
-        let suggestions = self.editor.suggestions(&self.items);
-        if suggestions.is_empty() {
-            self.render_status(frame, below);
+        self.render_input(frame, input, &self.ghost(&completion));
+        if completion.suggestions.is_empty() {
+            self.render_status(frame, below, completion.expected.as_ref());
         } else {
-            render_menu(frame, &suggestions, self.editor.selected, below);
+            render_menu(frame, &completion.suggestions, self.editor.selected, below);
         }
     }
 
@@ -313,7 +310,27 @@ impl App {
         }
     }
 
-    fn render_input(&self, frame: &mut Frame, area: Rect) {
+    /// Grey text after the line, when the cursor is at its end: the rest of
+    /// the selected suggestion, or the arguments the command still accepts.
+    fn ghost(&self, completion: &Completion) -> String {
+        let editor = &self.editor;
+        if editor.input.is_empty() || editor.cursor < editor.input.len() {
+            return String::new();
+        }
+        let word = &editor.input[completion.start..];
+        match completion.suggestions.get(editor.selected) {
+            Some(suggestion) if !word.is_empty() => suggestion
+                .insert
+                .strip_prefix(word)
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned(),
+            _ if word.is_empty() => completion.usage.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn render_input(&self, frame: &mut Frame, area: Rect, ghost: &str) {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().dark_gray())
@@ -326,7 +343,11 @@ impl App {
                 Span::styled(PLACEHOLDER, Style::new().dark_gray()),
             ])
         } else {
-            Line::from(vec![prompt, Span::raw(self.editor.input.as_str())])
+            Line::from(vec![
+                prompt,
+                Span::raw(self.editor.input.as_str()),
+                Span::styled(ghost.to_owned(), Style::new().dark_gray()),
+            ])
         };
         // Scroll horizontally so the cursor stays visible in a long line.
         let cursor_col = (PROMPT.width() + self.editor.input[..self.editor.cursor].width()) as u16;
@@ -335,7 +356,17 @@ impl App {
         frame.set_cursor_position((inner.x + cursor_col - offset, inner.y));
     }
 
-    fn render_status(&self, frame: &mut Frame, area: Rect) {
+    /// The status line: what the argument being typed is for, or the key
+    /// bindings, with the detected ORM on the right.
+    fn render_status(&self, frame: &mut Frame, area: Rect, expected: Option<&(String, String)>) {
+        if let (Some((usage, help)), false) = (expected, self.editor.exit_armed) {
+            let line = Line::from(vec![
+                Span::styled(format!("  {usage}"), Style::new().fg(ACCENT)),
+                Span::styled(format!("  {help}"), Style::new().dark_gray()),
+            ]);
+            frame.render_widget(line, area);
+            return;
+        }
         let hint = if self.editor.exit_armed {
             Span::styled("  Press Ctrl-C again to exit", Style::new().fg(ACCENT))
         } else if self.scroll > 0 {
@@ -361,10 +392,10 @@ impl App {
     }
 }
 
-fn render_menu(frame: &mut Frame, items: &[&MenuItem], selected: usize, area: Rect) {
+fn render_menu(frame: &mut Frame, items: &[Suggestion], selected: usize, area: Rect) {
     let name_width = items
         .iter()
-        .map(|item| item.name.width())
+        .map(|item| item.label.width())
         .max()
         .unwrap_or(0);
     // Keep the selection in view when there are more items than rows.
@@ -375,7 +406,7 @@ fn render_menu(frame: &mut Frame, items: &[&MenuItem], selected: usize, area: Re
         .skip(first)
         .take(MENU_ROWS)
         .map(|(index, item)| {
-            let name = format!("{:<name_width$}", item.name);
+            let name = format!("{:<name_width$}", item.label);
             if index == selected {
                 Line::from(vec![
                     Span::styled("  › ", Style::new().fg(ACCENT)),
@@ -518,7 +549,8 @@ mod tests {
             cwd: "/tmp".into(),
             detected: Vec::new(),
         };
-        let mut app = App::new(&startup, Vec::new());
+        let completer = super::super::completer(&startup);
+        let mut app = App::new(&startup, completer);
         for block in 0..blocks {
             let mut capture = Capture::default();
             capture.out(&format!("block {block}"));
@@ -673,5 +705,34 @@ mod tests {
             app.submit(&config(), "/help".into());
             screen(&mut app, width, height);
         }
+    }
+
+    #[test]
+    fn after_a_command_the_input_shows_what_it_expects() {
+        let mut app = app(0);
+        app.editor.insert("convert ");
+        let rows = screen(&mut app, 100, 24);
+        assert!(
+            rows[21].contains("> convert [PATH] [--from <ORM>]"),
+            "{rows:#?}"
+        );
+        assert!(
+            rows[23].contains("PATH  Path to the schema file"),
+            "{rows:#?}"
+        );
+
+        app.editor.insert("--from ");
+        let rows = screen(&mut app, 100, 24);
+        assert!(rows[21].contains("> convert --from <ORM>"), "{rows:#?}");
+        assert!(rows[23].contains("› prisma"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_selected_suggestion_completes_the_word_in_grey() {
+        let mut app = app(0);
+        app.editor.insert("convert --f");
+        let rows = screen(&mut app, 100, 24);
+        assert!(rows[21].contains("> convert --from"), "{rows:#?}");
+        assert!(rows[23].contains("› --from <ORM>"), "{rows:#?}");
     }
 }

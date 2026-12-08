@@ -1,17 +1,10 @@
 //! The line being typed in the interactive interface: cursor, history,
-//! command menu and key bindings. Independent of the terminal so it can be
-//! unit tested.
+//! completion menu and key bindings. Independent of the terminal so it can
+//! be unit tested.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// An entry of the command menu.
-pub(super) struct MenuItem {
-    pub name: String,
-    pub about: String,
-    /// CLI commands need arguments, so choosing one completes the line
-    /// instead of running it.
-    pub takes_args: bool,
-}
+use super::complete::{Completer, Completion, Suggestion};
 
 /// Result of a key press.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +25,7 @@ pub(super) struct Editor {
     history_pos: Option<usize>,
     /// Line being typed before browsing the history, restored by ↓.
     draft: String,
-    /// Selected entry of the command menu.
+    /// Selected entry of the completion menu.
     pub(super) selected: usize,
     /// Esc closed the menu; it reopens on the next edit.
     menu_dismissed: bool,
@@ -44,12 +37,13 @@ impl Editor {
     pub(super) fn handle_key(
         &mut self,
         key: KeyEvent,
-        items: &[MenuItem],
+        completer: &Completer,
         history: &[String],
     ) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let was_armed = std::mem::take(&mut self.exit_armed);
-        let suggestions = self.suggestions(items);
+        let completion = self.completion(completer);
+        let suggestions = &completion.suggestions;
 
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -73,12 +67,11 @@ impl Editor {
             KeyCode::Char('w') if ctrl => self.delete_word(),
             KeyCode::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Enter => {
-                if let Some(item) = suggestions.get(self.selected) {
-                    if !item.takes_args {
-                        return Action::Submit(item.name.clone());
+                if let Some(suggestion) = suggestions.get(self.selected) {
+                    if suggestion.run {
+                        return Action::Submit(suggestion.insert.clone());
                     }
-                    if self.input != item.name {
-                        self.complete(item);
+                    if completion.enter_completes && self.choose(&completion, suggestion) {
                         return Action::Redraw;
                     }
                 }
@@ -88,8 +81,8 @@ impl Editor {
                 }
             }
             KeyCode::Tab => {
-                if let Some(item) = suggestions.get(self.selected) {
-                    self.complete(item);
+                if let Some(suggestion) = suggestions.get(self.selected) {
+                    self.choose(&completion, suggestion);
                 }
             }
             KeyCode::Esc => self.menu_dismissed = true,
@@ -117,18 +110,15 @@ impl Editor {
         Action::Redraw
     }
 
-    /// Menu entries matching the line: session commands while typing
-    /// `/name`, CLI commands while typing their first word.
-    pub(super) fn suggestions<'a>(&self, items: &'a [MenuItem]) -> Vec<&'a MenuItem> {
-        if self.menu_dismissed || self.input.is_empty() || self.input.contains(char::is_whitespace)
-        {
-            return Vec::new();
+    /// What the completer proposes for the line up to the cursor. The menu
+    /// stays closed after Esc and while browsing the history, so that ↑/↓
+    /// keep browsing it.
+    pub(super) fn completion(&self, completer: &Completer) -> Completion {
+        let mut completion = completer.complete(&self.input[..self.cursor]);
+        if self.menu_dismissed || self.history_pos.is_some() {
+            completion.suggestions.clear();
         }
-        let session = self.input.starts_with('/');
-        items
-            .iter()
-            .filter(|item| item.takes_args != session && item.name.starts_with(&self.input))
-            .collect()
+        completion
     }
 
     pub(super) fn insert(&mut self, text: &str) {
@@ -137,12 +127,32 @@ impl Editor {
         self.edited();
     }
 
-    fn complete(&mut self, item: &MenuItem) {
-        let mut line = item.name.clone();
-        if item.takes_args {
-            line.push(' ');
+    /// Replaces the word being typed with `suggestion`.
+    ///
+    /// # Returns
+    ///
+    /// `false` when that changes nothing that matters: the word is already
+    /// typed in full (except a CLI command, which still gets its space).
+    fn choose(&mut self, completion: &Completion, suggestion: &Suggestion) -> bool {
+        let word = &self.input[completion.start..self.cursor];
+        let unchanged = if completion.command_word {
+            word == suggestion.insert
+        } else {
+            word == suggestion.insert.trim_end()
+        };
+        if unchanged {
+            return false;
         }
-        self.set_input(line);
+        // No second space when the line goes on after the cursor.
+        let mut insert = suggestion.insert.as_str();
+        if self.input[self.cursor..].starts_with(char::is_whitespace) {
+            insert = insert.trim_end();
+        }
+        self.input
+            .replace_range(completion.start..self.cursor, insert);
+        self.cursor = completion.start + insert.len();
+        self.edited();
+        true
     }
 
     pub(super) fn set_input(&mut self, input: String) {
@@ -155,6 +165,7 @@ impl Editor {
     fn edited(&mut self) {
         self.selected = 0;
         self.menu_dismissed = false;
+        self.history_pos = None;
     }
 
     fn delete_forward(&mut self) {
@@ -196,19 +207,18 @@ impl Editor {
             }
             Some(pos) => pos.saturating_sub(1),
         };
-        self.history_pos = Some(pos);
         self.set_input(history[pos].clone());
+        self.history_pos = Some(pos);
     }
 
     fn history_next(&mut self, history: &[String]) {
         match self.history_pos {
             None => {}
             Some(pos) if pos + 1 < history.len() => {
-                self.history_pos = Some(pos + 1);
                 self.set_input(history[pos + 1].clone());
+                self.history_pos = Some(pos + 1);
             }
             Some(_) => {
-                self.history_pos = None;
                 let draft = std::mem::take(&mut self.draft);
                 self.set_input(draft);
             }
@@ -220,27 +230,35 @@ impl Editor {
 mod tests {
     use super::*;
 
-    fn items() -> Vec<MenuItem> {
-        let item = |name: &str, takes_args| MenuItem {
+    use super::super::complete::MenuItem;
+
+    fn completer() -> Completer {
+        let item = |name: &str| MenuItem {
             name: name.to_owned(),
             about: format!("about {name}"),
-            takes_args,
+            takes_args: false,
         };
-        vec![
-            item("/help", false),
-            item("/exit", false),
-            item("convert", true),
-        ]
+        let cli = clap::Command::new("test").subcommand(
+            clap::Command::new("convert")
+                .arg(clap::Arg::new("path"))
+                .arg(clap::Arg::new("from").long("from").value_name("ORM")),
+        );
+        Completer::new(
+            vec![item("/help"), item("/exit")],
+            &cli,
+            Vec::new(),
+            std::path::PathBuf::new(),
+        )
     }
 
     fn press(editor: &mut Editor, code: KeyCode, history: &[String]) -> Action {
-        editor.handle_key(KeyEvent::from(code), &items(), history)
+        editor.handle_key(KeyEvent::from(code), &completer(), history)
     }
 
     fn ctrl(editor: &mut Editor, c: char) -> Action {
         editor.handle_key(
             KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
-            &items(),
+            &completer(),
             &[],
         )
     }
@@ -253,9 +271,10 @@ mod tests {
 
     fn names(editor: &Editor) -> Vec<String> {
         editor
-            .suggestions(&items())
+            .completion(&completer())
+            .suggestions
             .iter()
-            .map(|item| item.name.clone())
+            .map(|suggestion| suggestion.label.clone())
             .collect()
     }
 
@@ -370,5 +389,48 @@ mod tests {
         let mut editor = typed("convert a.prisma ");
         ctrl(&mut editor, 'w');
         assert_eq!(editor.input, "convert ");
+    }
+
+    #[test]
+    fn option_values_complete_with_enter_and_tab() {
+        let mut editor = typed("convert --from ");
+        assert_eq!(press(&mut editor, KeyCode::Enter, &[]), Action::Redraw);
+        assert_eq!(editor.input, "convert --from prisma ");
+
+        let mut editor = typed("convert --f");
+        press(&mut editor, KeyCode::Tab, &[]);
+        assert_eq!(editor.input, "convert --from ");
+    }
+
+    #[test]
+    fn enter_runs_a_line_whose_last_word_is_complete() {
+        let mut editor = typed("convert --from prisma");
+        assert_eq!(
+            press(&mut editor, KeyCode::Enter, &[]),
+            Action::Submit("convert --from prisma".into())
+        );
+    }
+
+    #[test]
+    fn completion_replaces_only_the_word_before_the_cursor() {
+        let mut editor = typed("convert --from pr a.prisma");
+        editor.cursor = "convert --from pr".len();
+        press(&mut editor, KeyCode::Tab, &[]);
+        assert_eq!(editor.input, "convert --from prisma a.prisma");
+        assert_eq!(editor.cursor, "convert --from prisma".len());
+    }
+
+    #[test]
+    fn history_is_browsed_without_the_menu() {
+        let history = vec!["/help".to_owned(), "/exit".to_owned()];
+        let mut editor = Editor::default();
+        press(&mut editor, KeyCode::Up, &history);
+        assert_eq!(editor.input, "/exit");
+        assert!(names(&editor).is_empty(), "the menu would take ↑");
+        press(&mut editor, KeyCode::Up, &history);
+        assert_eq!(editor.input, "/help");
+        // Editing the recalled line brings the menu back.
+        press(&mut editor, KeyCode::Backspace, &[]);
+        assert_eq!(names(&editor), ["/help"]);
     }
 }

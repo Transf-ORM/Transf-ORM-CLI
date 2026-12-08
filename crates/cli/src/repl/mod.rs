@@ -14,11 +14,12 @@ use crate::ui::Panel;
 use crate::{execute, Command, Console, StdConsole};
 
 mod commands;
+mod complete;
 mod editor;
 mod tui;
 
 use commands::SESSION_COMMANDS;
-use editor::MenuItem;
+use complete::{Completer, MenuItem};
 
 /// A line typed at the prompt that is not a session command.
 #[derive(Parser)]
@@ -75,7 +76,7 @@ impl Startup {
 pub(crate) fn run(config: &GlobalConfig) {
     let startup = Startup::detect();
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        if let Err(err) = tui::run(config, &startup, menu_items()) {
+        if let Err(err) = tui::run(config, &startup, completer(&startup)) {
             eprintln!("error: interactive interface failed: {err}");
         }
     } else {
@@ -114,26 +115,29 @@ fn run_lines(config: &GlobalConfig, startup: &Startup) {
     }
 }
 
-/// Entries of the prompt's command menu: session commands, then CLI
-/// commands from their clap definitions.
-fn menu_items() -> Vec<MenuItem> {
-    let session = SESSION_COMMANDS.iter().map(|command| MenuItem {
-        name: command.name.to_owned(),
-        about: command.about.to_owned(),
-        takes_args: false,
-    });
-    let commands = Line::command()
-        .get_subcommands()
+/// Completion of the prompt: session commands, then CLI commands and their
+/// arguments from their clap definitions, with the schemas detected at
+/// startup as path values.
+fn completer(startup: &Startup) -> Completer {
+    let session = SESSION_COMMANDS
+        .iter()
         .map(|command| MenuItem {
-            name: command.get_name().to_owned(),
-            about: command
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-            takes_args: true,
+            name: command.name.to_owned(),
+            about: command.about.to_owned(),
+            takes_args: false,
         })
-        .collect::<Vec<_>>();
-    session.chain(commands).collect()
+        .collect();
+    let schemas = startup
+        .detected
+        .iter()
+        .map(|schema| {
+            (
+                schema.path.to_string_lossy().into_owned(),
+                schema.orm.display_name.to_owned(),
+            )
+        })
+        .collect();
+    Completer::new(session, &Line::command(), schemas, startup.cwd.clone())
 }
 
 /// Runs one non-empty line typed at the prompt, writing to `console`.
