@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::ast::{RawAttr, RawModel, RawTypeAlias, RawValue};
+use super::ast::{RawAttr, RawField, RawModel, RawTypeAlias, RawValue};
 use super::behaviors;
 use super::mappers;
 
@@ -126,22 +126,13 @@ pub(super) fn resolve_models(
             if !model_names.contains(&field.base_type) {
                 continue;
             }
-            if let Some(rel_attr) = field.attr("relation") {
-                let owner_cols = rel_attr
-                    .named("fields")
-                    .map(RawValue::as_string_array)
-                    .unwrap_or_default();
-                if owner_cols.is_empty() {
-                    continue;
-                }
-                let rel_name = rel_attr
-                    .named("name")
-                    .and_then(|v| v.as_str().map(String::from))
-                    .or_else(|| {
-                        rel_attr
-                            .positional(0)
-                            .and_then(|v| v.as_str().map(String::from))
-                    });
+            let rel_attr = field.attr("relation");
+            let rel_name = rel_attr.and_then(relation_name);
+            let owner_cols = rel_attr
+                .and_then(|a| a.named("fields"))
+                .map(RawValue::as_string_array)
+                .unwrap_or_default();
+            if let Some(rel_attr) = rel_attr.filter(|_| !owner_cols.is_empty()) {
                 rel_infos.push(RelInfo {
                     owner: raw.name.clone(),
                     target: field.base_type.clone(),
@@ -163,36 +154,17 @@ pub(super) fn resolve_models(
                         .named("map")
                         .and_then(|v| v.as_str().map(String::from)),
                 });
-            } else if field.is_array {
-                let other = raw_models.iter().find(|m| m.name == field.base_type);
-                let other_is_array = other
-                    .map(|m| {
-                        m.fields
-                            .iter()
-                            .any(|f| f.base_type == raw.name && f.is_array)
-                    })
-                    .unwrap_or(false);
-                let other_has_fk = other
-                    .map(|m| {
-                        m.fields.iter().any(|f| {
-                            f.base_type == raw.name
-                                && f.attr("relation")
-                                    .map(|a| a.named("fields").is_some())
-                                    .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                if other_is_array && !other_has_fk {
-                    let mut pair = [raw.name.clone(), field.base_type.clone()];
-                    pair.sort();
-                    let rel_name = field
-                        .attr("relation")
-                        .and_then(|a| a.named("name").or_else(|| a.positional(0)))
-                        .and_then(|v| v.as_str().map(String::from));
-                    let key = (pair[0].clone(), pair[1].clone(), rel_name);
-                    if !implicit_m2m.contains(&key) {
-                        implicit_m2m.push(key);
-                    }
+            } else if field.is_array && has_list_back_field(raw, field, &rel_name, &raw_models) {
+                // Implicit many-to-many: both sides are lists and neither
+                // declares `fields:`. The back field is matched on the
+                // relation name, so a named M2M is found even when the same
+                // two models also share a one-to-many.
+                let mut pair = [raw.name.clone(), field.base_type.clone()];
+                pair.sort();
+                let [a, b] = pair;
+                let key = (a, b, rel_name);
+                if !implicit_m2m.contains(&key) {
+                    implicit_m2m.push(key);
                 }
             }
         }
@@ -241,7 +213,7 @@ pub(super) fn resolve_models(
                     name: rel_name.clone(),
                     kind: RelationKind::ManyToMany {
                         junction: JunctionTable {
-                            table: format!("_{}To{}", a, b),
+                            table: implicit_junction_name(a, b, rel_name.as_deref()),
                             from_column: "A".to_string(),
                             to_column: "B".to_string(),
                         },
@@ -260,6 +232,46 @@ pub(super) fn resolve_models(
             Ok(table)
         })
         .collect()
+}
+
+/// Relation name of a `@relation` attribute: `name:` or the first positional
+/// string (`@relation("Likes")`).
+fn relation_name(attr: &RawAttr) -> Option<String> {
+    attr.named("name")
+        .or_else(|| attr.positional(0))
+        .and_then(|v| v.as_str().map(String::from))
+}
+
+/// Whether the model referenced by the list field `field` of `model` has a
+/// list field back to `model` with the same relation name (an implicit
+/// many-to-many). In a self-relation, `field` itself is not its own back field.
+fn has_list_back_field(
+    model: &RawModel,
+    field: &RawField,
+    rel_name: &Option<String>,
+    raw_models: &[RawModel],
+) -> bool {
+    raw_models
+        .iter()
+        .find(|m| m.name == field.base_type)
+        .is_some_and(|other| {
+            other.fields.iter().any(|f| {
+                f.base_type == model.name
+                    && f.is_array
+                    && !(other.name == model.name && f.name == field.name)
+                    && f.attr("relation").and_then(relation_name) == *rel_name
+            })
+        })
+}
+
+/// Name of the table Prisma creates for an implicit many-to-many between `a`
+/// and `b` (sorted): `_{RelationName}` when the relation is named,
+/// `_{A}To{B}` otherwise.
+fn implicit_junction_name(a: &str, b: &str, rel_name: Option<&str>) -> String {
+    match rel_name {
+        Some(name) => format!("_{name}"),
+        None => format!("_{a}To{b}"),
+    }
 }
 
 /// Cardinality of the relation described by `ri`, the same on both sides.
