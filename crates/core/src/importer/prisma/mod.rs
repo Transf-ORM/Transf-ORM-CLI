@@ -116,7 +116,13 @@ pub fn parse_schema(input: &str) -> Result<Schema, super::ImportError> {
 
     let enum_names: HashSet<String> = enums.iter().map(|e| e.name.clone()).collect();
 
-    let tables = resolver::resolve_models(raw_models, &model_names, &enum_names, &type_aliases)?;
+    let tables = resolver::resolve_models(
+        raw_models,
+        &model_names,
+        &enum_names,
+        &type_aliases,
+        &database,
+    )?;
 
     let views = resolver::resolve_views(raw_views, &enum_names, &type_aliases)?;
 
