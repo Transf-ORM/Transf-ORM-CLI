@@ -21,12 +21,26 @@ pub(super) fn extract_db_naming(raw: &RawModel) -> (Option<String>, Option<Strin
 
 /// Extracts a column list from `named("fields")` or `positional(0)`.
 ///
-/// Used for `@@index`, `@@unique`, `@@id` and similar multi-column attributes.
+/// Used for `@@unique`, `@@id` and similar multi-column attributes. A column
+/// written with arguments (`a(sort: Desc)`, `title(length: 10)`) is parsed as a
+/// call: its name is kept, so the column is never dropped.
 pub(super) fn extract_columns_from_attr(attr: &RawAttr) -> Vec<String> {
-    attr.named("fields")
-        .or_else(|| attr.positional(0))
-        .map(RawValue::as_string_array)
-        .unwrap_or_default()
+    match attr.named("fields").or_else(|| attr.positional(0)) {
+        Some(RawValue::Array(items)) => items.iter().filter_map(column_name).collect(),
+        Some(other) => column_name(other).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Column name of one item of a column list: `a`, `"a"` or `a(...)`.
+fn column_name(v: &RawValue) -> Option<String> {
+    match v {
+        RawValue::Call(name, _) => Some(name.clone()),
+        other => other
+            .as_ident()
+            .or_else(|| other.as_str())
+            .map(String::from),
+    }
 }
 
 // ── Index helpers ──────────────────────────────────────────────────────────

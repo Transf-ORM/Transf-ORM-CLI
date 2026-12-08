@@ -455,11 +455,12 @@ fn build_scalar_table(
                 columns: vec![field.name.clone()],
             });
         }
-        let has_unique =
-            field.attr("unique").is_some() || alias_attrs.iter().any(|a| a.path == "unique");
-        if has_unique {
+        let unique_attr = field
+            .attr("unique")
+            .or_else(|| alias_attrs.iter().find(|a| a.path == "unique"));
+        if let Some(a) = unique_attr {
             table.unique_constraints.push(UniqueConstraint {
-                name: None,
+                name: a.named("map").and_then(|v| v.as_str().map(String::from)),
                 columns: vec![field.name.clone()],
             });
         }
