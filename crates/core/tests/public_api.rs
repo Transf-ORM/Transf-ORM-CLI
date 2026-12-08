@@ -44,3 +44,21 @@ fn public_facade_exposes_ir_types_and_orm_lookup() {
     let _: Option<api::OrmKind> = None;
     let _: Option<api::OrmMetadata> = None;
 }
+
+#[test]
+fn public_facade_detects_schemas_in_a_directory() {
+    let dir = std::env::temp_dir().join(format!("transf-orm-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("prisma")).unwrap();
+    std::fs::write(dir.join("prisma").join("schema.prisma"), "").unwrap();
+
+    let found = api::detect_in_dir(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].orm.name, "prisma");
+    assert_eq!(
+        found[0].path,
+        std::path::Path::new("prisma").join("schema.prisma")
+    );
+}
