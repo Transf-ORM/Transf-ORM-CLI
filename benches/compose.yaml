@@ -1,0 +1,71 @@
+# Reference environment of benches/ (see benches/README.md, "Environment").
+#
+# - env/Dockerfile pins the software: OS, Rust toolchain, measurement tools.
+# - This file pins how the measurement runs: resources, isolation, mounts.
+#
+# Start it with `bash benches/bench.sh`: the script fills the BENCH_* variables
+# below from the host (commit, user, cache folder) before calling compose.
+# Any change to this file or to env/Dockerfile is a new environment: bump
+# BENCH_ENV_VERSION in env/Dockerfile.
+
+name: transf-orm-bench
+
+x-common: &common
+  image: transf-orm-bench:env1
+  user: "${BENCH_UID:?run benches/bench.sh}:${BENCH_GID:?run benches/bench.sh}"
+  working_dir: /src
+  environment: &common-env
+    HOME: /tmp
+    CARGO_HOME: /cache/cargo
+    CARGO_TARGET_DIR: /cache/target
+  volumes:
+    # Sources read-only: the measurement cannot change the repository.
+    - ..:/src:ro
+    # Cargo registry and build, kept on the host between runs.
+    - ${BENCH_CACHE:?run benches/bench.sh}:/cache
+
+services:
+  # Builds the image, downloads the dependencies and compiles the release
+  # binary. The only step with network access.
+  prepare:
+    <<: *common
+    build:
+      context: ./env
+    command: ["sh", "-c", "cargo fetch --locked && cargo build --release --locked --quiet"]
+
+  # Measures the binary built by `prepare`: no network, one pinned CPU, 4 GB of
+  # memory without swap. Only benches/results/ is writable.
+  bench: &measure
+    <<: *common
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    network_mode: none
+    cpuset: "${BENCH_CPUSET:-2}"
+    mem_limit: 4g
+    memswap_limit: 4g
+    environment:
+      <<: *common-env
+      CARGO_NET_OFFLINE: "true"
+      SCHEMA_DIR: /tmp/schemas
+      BENCH_CPUSET: "${BENCH_CPUSET:-2}"
+      BENCH_COMMIT: "${BENCH_COMMIT:?run benches/bench.sh}"
+      BENCH_DIRTY: "${BENCH_DIRTY:-no}"
+      BENCH_IMAGE: transf-orm-bench:env1
+      BENCH_IMAGE_ID: "${BENCH_IMAGE_ID:-}"
+      RUNS: "${RUNS:-30}"
+      WARMUP: "${WARMUP:-3}"
+      RSS_RUNS: "${RSS_RUNS:-5}"
+      INSTR_RUNS: "${INSTR_RUNS:-3}"
+    volumes:
+      - ..:/src:ro
+      - ${BENCH_CACHE:?run benches/bench.sh}:/cache
+      - ./results:/src/benches/results
+    entrypoint: ["bash", "benches/run.sh"]
+
+  # Profiles where the instructions and the peak heap go (benches/profile.sh),
+  # with the same isolation and resources as `bench`. Not part of the
+  # environment version: it does not produce reference measurements.
+  profile:
+    <<: *measure
+    entrypoint: ["bash", "benches/profile.sh"]
