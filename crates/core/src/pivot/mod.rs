@@ -172,10 +172,10 @@ pub struct Schema {
 }
 
 impl Schema {
-    /// Create an empty schema for the given database with `pivot_version = "1.0.0"`.
+    /// Create an empty schema for the given database with `pivot_version = "1.1.0"`.
     pub fn new(database: DatabaseKind) -> Self {
         Self {
-            pivot_version: "1.0.0".to_string(),
+            pivot_version: "1.1.0".to_string(),
             database,
             dialect_version: None,
             db_schemas: Vec::new(),

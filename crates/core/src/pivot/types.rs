@@ -3,10 +3,17 @@ use serde::{Deserialize, Serialize};
 /// Abstract scalar type — database-agnostic representation of a column's value kind.
 ///
 /// Paired with an optional [`DbHint`] inside [`ColumnType`] to preserve
-/// database-specific precision (e.g. `String` + `DbHint::VarChar { length: 255 }`).
+/// database-specific precision (e.g. `String` + `DbHint::VarChar { length: Some(255) }`).
+/// The scalar must never contradict the hint: when the pivot can express a native
+/// type (e.g. `DATE`, `NUMERIC(12, 2)`, `TIMESTAMPTZ`), the scalar carries it and the
+/// hint only adds what the scalar cannot (length, unsigned, exact SQL type name).
 /// Without a hint, exporters fall back to a sensible default for the target database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ScalarType {
     String,
     Int,
@@ -20,14 +27,19 @@ pub enum ScalarType {
     },
     Boolean,
     Date,
+    /// Time of day without date.
     Time {
         precision: u8,
+        /// `true` for `TIME WITH TIME ZONE` (PostgreSQL `TIMETZ`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        with_timezone: bool,
     },
     DateTime {
         precision: u8,
     },
     Timestamp {
         precision: u8,
+        #[serde(alias = "with_timezone")] // key written by pivot 1.0.0
         with_timezone: bool,
     },
     Json,
@@ -55,6 +67,7 @@ pub enum ScalarType {
     /// Exporters targeting a different ORM must decide how to handle this — usually
     /// by emitting a warning and carrying the raw expression through.
     Unsupported {
+        #[serde(alias = "type_name")] // key written by pivot 1.0.0
         type_name: String,
     },
 }
@@ -62,35 +75,74 @@ pub enum ScalarType {
 /// Database-specific type hint layered on top of [`ScalarType`].
 ///
 /// Required to avoid lossy conversions: Prisma represents `@db.VarChar(255)` as
-/// `ScalarType::String` + `DbHint::VarChar { length: 255 }`. Without the hint,
+/// `ScalarType::String` + `DbHint::VarChar { length: Some(255) }`. Without the hint,
 /// the exporter would emit a plain `text` column and lose the length constraint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum DbHint {
     // ── String types ───────────────────────────────────────────────────────
+    /// VARCHAR(n). `length: None` means `VARCHAR(MAX)` (SQL Server).
     VarChar {
-        length: u32,
+        length: Option<u32>,
     },
     Char {
+        length: u32,
+    },
+    /// SQL Server NVARCHAR(n) — Unicode variable-length string. `None` means `MAX`.
+    NVarChar {
+        length: Option<u32>,
+    },
+    /// SQL Server NCHAR(n) — Unicode fixed-length string.
+    NChar {
         length: u32,
     },
     Text,
     TinyText,
     MediumText,
     LongText,
+    /// SQL Server NTEXT — legacy Unicode large text.
+    NText,
+    /// PostgreSQL CITEXT — case-insensitive text.
+    Citext,
+    /// PostgreSQL `"char"` — single-byte internal character type.
+    SingleChar,
     // ── Integer types ──────────────────────────────────────────────────────
+    /// TINYINT (1 byte). `unsigned` for MySQL `TINYINT UNSIGNED`.
+    TinyInt {
+        #[serde(default, skip_serializing_if = "is_false")]
+        unsigned: bool,
+    },
     /// Explicit SMALLINT / INT2 column type hint (e.g. `@db.SmallInt`).
-    SmallInt,
+    SmallInt {
+        #[serde(default, skip_serializing_if = "is_false")]
+        unsigned: bool,
+    },
+    /// MEDIUMINT (3 bytes, MySQL).
+    MediumInt {
+        #[serde(default, skip_serializing_if = "is_false")]
+        unsigned: bool,
+    },
     /// Explicit INT / INT4 column type hint (e.g. MySQL `@db.Int`).
-    Int,
+    Int {
+        #[serde(default, skip_serializing_if = "is_false")]
+        unsigned: bool,
+    },
     /// Explicit BIGINT / INT8 column type hint (e.g. `@db.BigInt`).
-    BigInt,
-    TinyInt,
-    MediumInt,
+    BigInt {
+        #[serde(default, skip_serializing_if = "is_false")]
+        unsigned: bool,
+    },
     Year,
     // ── Floating point ─────────────────────────────────────────────────────
-    /// Single-precision FLOAT (4 bytes).
-    Float,
+    /// FLOAT, optionally FLOAT(n) (SQL Server: n = mantissa bits).
+    Float {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precision: Option<u8>,
+    },
     /// DOUBLE PRECISION / FLOAT8 (8 bytes).
     DoublePrecision,
     /// REAL — alias for single-precision float in PostgreSQL.
@@ -99,9 +151,12 @@ pub enum DbHint {
         precision: u8,
         scale: u8,
     },
+    /// SQL Server SMALLMONEY.
+    SmallMoney,
     // ── Binary / blob types ────────────────────────────────────────────────
+    /// VARBINARY(n). `length: None` means `VARBINARY(MAX)` (SQL Server).
     VarBinary {
-        length: u32,
+        length: Option<u32>,
     },
     Binary {
         length: u32,
@@ -110,6 +165,8 @@ pub enum DbHint {
     Blob,
     MediumBlob,
     LongBlob,
+    /// SQL Server IMAGE — legacy large binary.
+    Image,
     /// PostgreSQL BYTEA — variable-length binary string.
     ByteA,
     /// BIT(n) or VARBIT(n) — fixed or variable-length bit string.
@@ -131,11 +188,21 @@ pub enum DbHint {
     Timestamp {
         precision: u8,
     },
-    /// PostgreSQL TIMESTAMPTZ shorthand.
+    /// PostgreSQL TIMESTAMPTZ (precision lives in [`ScalarType::Timestamp`]).
     Timestamptz,
-    /// PostgreSQL TIMETZ shorthand.
+    /// PostgreSQL TIMETZ (precision lives in [`ScalarType::Time`]).
     Timetz,
     Interval,
+    /// SQL Server DATETIME2(n).
+    DateTime2 {
+        precision: u8,
+    },
+    /// SQL Server SMALLDATETIME (minute precision).
+    SmallDateTime,
+    /// SQL Server DATETIMEOFFSET(n) — date and time with timezone offset.
+    DateTimeOffset {
+        precision: u8,
+    },
     // ── PostgreSQL-specific ────────────────────────────────────────────────
     /// PostgreSQL UUID column type (as opposed to storing UUID as TEXT).
     Uuid,
@@ -149,11 +216,18 @@ pub enum DbHint {
     Money,
     /// PostgreSQL OID.
     Oid,
+    /// SQL Server UNIQUEIDENTIFIER (GUID).
+    UniqueIdentifier,
     // ── Catch-all ──────────────────────────────────────────────────────────
     /// Arbitrary database type expression not covered by other variants.
     Custom {
+        #[serde(alias = "type_expr")] // key written by pivot 1.0.0
         type_expr: String,
     },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Full type descriptor for a column: abstract kind + optional DB-specific hint.
@@ -166,7 +240,7 @@ pub enum DbHint {
 /// // Prisma: String @db.VarChar(255)
 /// let col = ColumnType {
 ///     scalar: ScalarType::String,
-///     db_hint: Some(DbHint::VarChar { length: 255 }),
+///     db_hint: Some(DbHint::VarChar { length: Some(255) }),
 ///     array: false,
 /// };
 ///
