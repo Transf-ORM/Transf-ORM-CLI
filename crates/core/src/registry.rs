@@ -32,9 +32,17 @@ pub static ORMS: &[OrmDescriptor] = &[OrmDescriptor {
 }];
 
 /// Detect the ORM from a file path's extension.
+///
+/// When several ORMs share the extension, the first registered one is
+/// returned; such ORMs must have `certain: false` so the user is asked to
+/// confirm.
 pub fn detect(path: &str) -> Option<&'static OrmDescriptor> {
+    detect_in(ORMS, path)
+}
+
+fn detect_in<'a>(orms: &'a [OrmDescriptor], path: &str) -> Option<&'a OrmDescriptor> {
     let ext = std::path::Path::new(path).extension()?.to_str()?;
-    let orm = ORMS.iter().find(|o| o.extensions.contains(&ext));
+    let orm = orms.iter().find(|o| o.extensions.contains(&ext));
     tracing::debug!(
         path,
         ext,
@@ -46,7 +54,11 @@ pub fn detect(path: &str) -> Option<&'static OrmDescriptor> {
 
 /// Find an ORM descriptor by its CLI name (case-insensitive).
 pub fn find_by_name(name: &str) -> Option<&'static OrmDescriptor> {
-    let orm = ORMS.iter().find(|o| o.name.eq_ignore_ascii_case(name));
+    find_in(ORMS, name)
+}
+
+fn find_in<'a>(orms: &'a [OrmDescriptor], name: &str) -> Option<&'a OrmDescriptor> {
+    let orm = orms.iter().find(|o| o.name.eq_ignore_ascii_case(name));
     tracing::debug!(name, found = orm.is_some(), "looked up ORM by name");
     orm
 }
@@ -54,4 +66,178 @@ pub fn find_by_name(name: &str) -> Option<&'static OrmDescriptor> {
 /// List CLI names of all known ORMs.
 pub fn names() -> Vec<&'static str> {
     ORMS.iter().map(|o| o.name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake registry where `.ts` is shared by two ORMs, to exercise the
+    /// ambiguous case that the real registry does not have yet.
+    const FAKE: &[OrmDescriptor] = &[
+        OrmDescriptor {
+            name: "prisma",
+            display_name: "Prisma",
+            extensions: &["prisma"],
+            certain: true,
+            make_importer: None,
+            make_exporter: None,
+        },
+        OrmDescriptor {
+            name: "typeorm",
+            display_name: "TypeORM",
+            extensions: &["ts"],
+            certain: false,
+            make_importer: None,
+            make_exporter: None,
+        },
+        OrmDescriptor {
+            name: "drizzle",
+            display_name: "Drizzle",
+            extensions: &["ts", "mts"],
+            certain: false,
+            make_importer: None,
+            make_exporter: None,
+        },
+    ];
+
+    // ── detect ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn detect_known_extension() {
+        let orm = detect("schema.prisma").expect("prisma should be detected");
+        assert_eq!(orm.name, "prisma");
+        assert!(orm.certain);
+    }
+
+    #[test]
+    fn detect_known_extension_in_nested_path() {
+        let orm = detect("some/dir/prisma/schema.prisma").expect("prisma should be detected");
+        assert_eq!(orm.name, "prisma");
+    }
+
+    #[test]
+    fn detect_unknown_extension() {
+        assert!(detect("schema.unknown").is_none());
+        assert!(detect("schema.prisma.bak").is_none());
+    }
+
+    #[test]
+    fn detect_without_extension() {
+        assert!(detect("schema").is_none());
+        assert!(detect("prisma").is_none());
+        assert!(detect(".prisma").is_none(), "a dotfile has no extension");
+        assert!(detect("").is_none());
+    }
+
+    #[test]
+    fn detect_ambiguous_extension_is_not_certain() {
+        let orm = detect_in(FAKE, "entities.ts").expect(".ts should be detected");
+        assert!(!orm.certain, "a shared extension must require confirmation");
+    }
+
+    #[test]
+    fn detect_ambiguous_extension_returns_first_registered() {
+        assert_eq!(detect_in(FAKE, "entities.ts").unwrap().name, "typeorm");
+        assert_eq!(detect_in(FAKE, "schema.mts").unwrap().name, "drizzle");
+    }
+
+    /// Extensions shared by several ORMs where at least one is marked `certain`.
+    fn certain_shared_extensions(orms: &[OrmDescriptor]) -> Vec<&'static str> {
+        let mut bad = Vec::new();
+        for orm in orms.iter().filter(|o| o.certain) {
+            for ext in orm.extensions {
+                let shared = orms.iter().filter(|o| o.extensions.contains(ext)).count() > 1;
+                if shared && !bad.contains(ext) {
+                    bad.push(*ext);
+                }
+            }
+        }
+        bad
+    }
+
+    /// Guards the registry itself: an extension shared by several ORMs
+    /// cannot be marked `certain`, or the CLI would silently pick one.
+    #[test]
+    fn shared_extensions_are_never_certain() {
+        assert_eq!(certain_shared_extensions(ORMS), Vec::<&str>::new());
+        assert_eq!(certain_shared_extensions(FAKE), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn certain_shared_extension_is_reported() {
+        const BAD: &[OrmDescriptor] = &[
+            OrmDescriptor {
+                name: "a",
+                display_name: "A",
+                extensions: &["ts"],
+                certain: true,
+                make_importer: None,
+                make_exporter: None,
+            },
+            OrmDescriptor {
+                name: "b",
+                display_name: "B",
+                extensions: &["ts"],
+                certain: false,
+                make_importer: None,
+                make_exporter: None,
+            },
+        ];
+        assert_eq!(certain_shared_extensions(BAD), vec!["ts"]);
+    }
+
+    // ── find_by_name ────────────────────────────────────────────────────────
+
+    #[test]
+    fn find_by_name_exact() {
+        assert_eq!(find_by_name("prisma").unwrap().display_name, "Prisma");
+    }
+
+    #[test]
+    fn find_by_name_is_case_insensitive() {
+        for name in ["PRISMA", "Prisma", "pRiSmA"] {
+            let orm = find_by_name(name).unwrap_or_else(|| panic!("{name} should be found"));
+            assert_eq!(orm.name, "prisma");
+        }
+    }
+
+    #[test]
+    fn find_by_name_unknown_returns_none() {
+        assert!(find_by_name("doctrine").is_none());
+        assert!(find_by_name("").is_none());
+        assert!(find_by_name(" prisma").is_none(), "names are not trimmed");
+        assert!(
+            find_by_name("Prisma ORM").is_none(),
+            "display names do not match"
+        );
+    }
+
+    #[test]
+    fn find_in_picks_the_right_entry() {
+        assert_eq!(find_in(FAKE, "DRIZZLE").unwrap().name, "drizzle");
+        assert!(find_in(FAKE, "sequelize").is_none());
+    }
+
+    // ── names ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn names_contains_every_registered_orm() {
+        let names = names();
+        assert_eq!(names.len(), ORMS.len());
+        for orm in ORMS {
+            assert!(names.contains(&orm.name), "{} is missing", orm.name);
+        }
+        assert!(names.contains(&"prisma"));
+    }
+
+    #[test]
+    fn names_are_lowercase_unique_and_findable() {
+        let names = names();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(*name, name.to_lowercase(), "CLI names must be lowercase");
+            assert!(!names[..i].contains(name), "duplicate ORM name `{name}`");
+            assert_eq!(find_by_name(name).unwrap().name, *name);
+        }
+    }
 }
