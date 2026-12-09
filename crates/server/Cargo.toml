@@ -2,8 +2,21 @@
 name = "transf-orm-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 tracing.workspace = true
 clap.workspace = true
+serde_json.workspace = true
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal"] }
+tower-http = { version = "0.7", features = ["trace", "catch-panic"] }
 transf-orm-core = { path = "../core" }
+sea-orm = { version = "2", default-features = false, features = ["macros", "sqlx-postgres", "runtime-tokio-rustls", "with-uuid", "with-chrono"] }
+uuid = { version = "1", features = ["v7"] }
+sea-orm-migration = { version = "2", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
+tower = { version = "0.5", features = ["util"] }

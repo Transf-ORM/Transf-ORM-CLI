@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use transf_orm_cli::Command;
-use transf_orm_core::config::{DebugLevel, GlobalConfig};
+use transf_orm_core::api::{DebugLevel, GlobalConfig};
 use transf_orm_server::ServerArgs;
 
 #[derive(Parser)]
@@ -71,7 +71,10 @@ fn dispatch(args: Args) {
                 )
                 .exit();
         }
-        transf_orm_server::run(&config, args.server);
+        if let Err(err) = transf_orm_server::run(&config, args.server.into()) {
+            eprintln!("error: could not start the server: {err}");
+            std::process::exit(1);
+        }
     } else {
         transf_orm_cli::run(&config, args.command);
     }

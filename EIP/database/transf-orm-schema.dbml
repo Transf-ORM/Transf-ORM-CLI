@@ -1,33 +1,45 @@
 // Transf-ORM — Schéma DB
 // A coller sur https://dbdiagram.io pour visualiser
+//
+// Conventions (cf. ADR-0006 et la migration `users` de #90) :
+// - Les `id` sont des UUIDv7 générés par le serveur (SeaORM `before_save`),
+//   pas par la base : imprévisibles, mais triés par date de création.
+// - `created_at` / `updated_at` sont remplis par le serveur à chaque écriture.
+// - Les ORM ne sont pas une table : ils sont identifiés par leur slug
+//   (`prisma`, `drizzle`...) issu de `core::registry` (#92).
+// - Le `state` OAuth n'est pas stocké : JWT signé + cookie nonce (#92).
 
 Table users {
-  id                UUID [pk, default: `gen_random_uuid()`]
-  email             varchar(255) [not null, unique]
+  id                UUID [pk]
+  email             varchar(255) [not null, note: 'toujours stocké en minuscules']
   password_hash     varchar(255) [not null]
-  name              varchar(255)
+  name              varchar(255) [not null]
   email_verified_at timestamptz
   created_at        timestamptz [not null, default: `now()`]
   updated_at        timestamptz [not null, default: `now()`]
+  deleted_at        timestamptz [note: 'suppression douce ; libère l\'email']
+
+  Note: 'Un seul compte actif par email : index unique partiel ON users (lower(email)) WHERE deleted_at IS NULL (non exprimable en DBML, en migration SQL)'
 }
 
 Table refresh_tokens {
-  id          UUID [pk, default: `gen_random_uuid()`]
+  id          UUID [pk]
   user_id     UUID [not null, ref: > users.id]
-  token_hash  varchar(255) [not null]
+  token_hash  varchar(255) [not null, unique]
   expires_at  timestamptz [not null]
+  revoked_at  timestamptz [note: 'rempli par /auth/logout ou à la rotation par /auth/refresh']
   created_at  timestamptz [not null, default: `now()`]
 }
 
 Table teams {
-  id         UUID [pk, default: `gen_random_uuid()`]
+  id         UUID [pk]
   name       varchar(255) [not null]
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
 }
 
 Table team_members {
-  id        UUID [pk, default: `gen_random_uuid()`]
+  id        UUID [pk]
   team_id   UUID [not null, ref: > teams.id]
   user_id   UUID [not null, ref: > users.id]
   role      team_role [not null, default: 'member']
@@ -41,7 +53,7 @@ Table team_members {
 }
 
 Table invitations {
-  id          UUID [pk, default: `gen_random_uuid()`]
+  id          UUID [pk]
   team_id     UUID [not null, ref: > teams.id]
   email       varchar(255) [not null]
   role        team_role [not null, default: 'member']
@@ -53,17 +65,18 @@ Table invitations {
 }
 
 Table plans {
-  id              UUID [pk, default: `gen_random_uuid()`]
-  slug            varchar(50) [not null, unique]
-  name            varchar(100) [not null]
-  max_projects    integer [not null]
-  max_members     integer [not null]
-  price_cents     integer [not null]
-  stripe_price_id varchar(255)
+  id                       UUID [pk]
+  slug                     varchar(50) [not null, unique]
+  name                     varchar(100) [not null]
+  max_projects             integer [not null]
+  max_members              integer [not null]
+  max_transforms_per_month integer [not null]
+  price_cents              integer [not null]
+  stripe_price_id          varchar(255)
 }
 
 Table subscriptions {
-  id                     UUID [pk, default: `gen_random_uuid()`]
+  id                     UUID [pk]
   team_id                UUID [not null, unique, ref: > teams.id]
   plan_id                UUID [not null, ref: > plans.id]
   status                 subscription_status [not null, default: 'active']
@@ -74,14 +87,22 @@ Table subscriptions {
   updated_at             timestamptz [not null, default: `now()`]
 }
 
-Table orms {
-  id   UUID [pk, default: `gen_random_uuid()`]
-  slug varchar(50) [not null, unique]
-  name varchar(100) [not null]
+Table usage_events {
+  id         UUID [pk]
+  team_id    UUID [not null, ref: > teams.id]
+  kind       usage_kind [not null]
+  job_id     UUID [ref: > transform_jobs.id]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (team_id, created_at)
+  }
+
+  Note: 'Rattaché à la team et non au project : supprimer un project ne remet pas l\'usage mensuel à zéro (#92)'
 }
 
 Table projects {
-  id          UUID [pk, default: `gen_random_uuid()`]
+  id          UUID [pk]
   team_id     UUID [not null, ref: > teams.id]
   name        varchar(255) [not null]
   description text
@@ -91,7 +112,7 @@ Table projects {
 }
 
 Table project_collaborators {
-  id         UUID [pk, default: `gen_random_uuid()`]
+  id         UUID [pk]
   project_id UUID [not null, ref: > projects.id]
   user_id    UUID [not null, ref: > users.id]
   added_by   UUID [not null, ref: > users.id]
@@ -103,22 +124,24 @@ Table project_collaborators {
 }
 
 Table schema_files {
-  id          UUID [pk, default: `gen_random_uuid()`]
-  project_id  UUID [not null, ref: > projects.id]
-  orm_id      UUID [ref: > orms.id]
-  filename    varchar(255) [not null]
-  path        varchar(1024) [not null]
-  source      file_source [not null, default: 'upload']
-  uploaded_by UUID [ref: > users.id]
-  created_at  timestamptz [not null, default: `now()`]
+  id                 UUID [pk]
+  project_id         UUID [not null, ref: > projects.id]
+  orm                varchar(50) [note: 'slug de core::registry ; NULL tant que non détecté']
+  filename           varchar(255) [not null]
+  path               varchar(1024) [not null]
+  source             file_source [not null, default: 'upload']
+  translated_from_id UUID [ref: > schema_files.id, note: 'fichier source dont celui-ci est la traduction']
+  produced_by_job_id UUID [ref: > transform_jobs.id, note: 'job qui a produit ce fichier']
+  uploaded_by        UUID [ref: > users.id]
+  created_at         timestamptz [not null, default: `now()`]
 }
 
 Table file_versions {
-  id             UUID [pk, default: `gen_random_uuid()`]
+  id             UUID [pk]
   file_id        UUID [not null, ref: > schema_files.id]
   version_number integer [not null]
-  storage_key    varchar(1024) [not null]
-  content        text [note: 'utilisé seulement si stockage direct en DB (MVP)']
+  storage_key    varchar(1024) [note: 'clé dans le stockage objet']
+  content        text [note: 'contenu stocké directement en base (MVP)']
   origin         version_origin [not null]
   created_by     UUID [ref: > users.id]
   job_id         UUID [ref: > transform_jobs.id]
@@ -127,33 +150,58 @@ Table file_versions {
   indexes {
     (file_id, version_number) [unique]
   }
+
+  Note: 'Exactement un de storage_key / content est rempli : CHECK ((storage_key IS NULL) <> (content IS NULL)) en migration SQL. Un revert crée une nouvelle version (origin = revert).'
+}
+
+Table pivot_versions {
+  id              UUID [pk]
+  file_version_id UUID [not null, unique, ref: - file_versions.id]
+  pivot_version   varchar(20) [not null, note: 'version SemVer du format pivot']
+  pivot           jsonb [not null]
+  created_at      timestamptz [not null, default: `now()`]
+
+  Note: 'Pivot produit pour une version de fichier (#121), base du diff et du revert'
 }
 
 Table transform_jobs {
-  id           UUID [pk, default: `gen_random_uuid()`]
+  id           UUID [pk]
   project_id   UUID [not null, ref: > projects.id]
-  from_orm_id  UUID [ref: > orms.id]
-  to_orm_id    UUID [not null, ref: > orms.id]
+  from_orm     varchar(50) [note: 'slug de core::registry ; NULL = détection auto']
+  to_orm       varchar(50) [not null, note: 'slug de core::registry']
   description  text
   status       job_status [not null, default: 'pending']
   requested_by UUID [not null, ref: > users.id]
+  attempts     integer [not null, default: 0]
+  locked_by    varchar(255) [note: 'identifiant du worker qui traite le job']
+  locked_at    timestamptz [note: 'prise du job ; un job running dont locked_at est trop ancien est repris']
   started_at   timestamptz
   finished_at  timestamptz
   created_at   timestamptz [not null, default: `now()`]
+
+  indexes {
+    (status, created_at)
+  }
+
+  Note: 'Sert aussi de file d\'attente : les workers prennent les jobs pending avec SELECT ... FOR UPDATE SKIP LOCKED (ADR-0006, #104)'
 }
 
 Table transform_job_files {
-  id                 UUID [pk, default: `gen_random_uuid()`]
+  id                 UUID [pk]
   job_id             UUID [not null, ref: > transform_jobs.id]
   file_id            UUID [not null, ref: > schema_files.id]
   result             job_file_result
   suggestion         text [note: 'piste proposée si pas de traduction exacte']
   error_message      text
   output_version_id  UUID [ref: > file_versions.id]
+
+  indexes {
+    (job_id, file_id) [unique]
+  }
 }
 
 Table git_integrations {
-  id                      UUID [pk, default: `gen_random_uuid()`]
+  id                      UUID [pk]
   team_id                 UUID [not null, ref: > teams.id]
   provider                git_provider [not null]
   access_token_encrypted  text [not null]
@@ -167,20 +215,23 @@ Table git_integrations {
 }
 
 Table project_repo_links {
-  id             UUID [pk, default: `gen_random_uuid()`]
-  project_id     UUID [not null, unique, ref: > projects.id]
-  integration_id UUID [not null, ref: > git_integrations.id]
-  repo_full_name varchar(255) [not null]
-  branch         varchar(255) [not null, default: 'main']
-  auto_import    boolean [not null, default: false]
-  linked_at      timestamptz [not null, default: `now()`]
+  id               UUID [pk]
+  project_id       UUID [not null, unique, ref: > projects.id]
+  integration_id   UUID [not null, ref: > git_integrations.id]
+  provider_repo_id varchar(255) [not null, note: 'id stable chez le provider (le repoId de la spec), survit à un renommage']
+  repo_full_name   varchar(255) [not null, note: 'owner/repo, pour l\'affichage ; mis à jour si le repo est renommé']
+  branch           varchar(255) [not null, default: 'main']
+  auto_import      boolean [not null, default: false]
+  linked_at        timestamptz [not null, default: `now()`]
 }
 
 Table pull_requests {
-  id              UUID [pk, default: `gen_random_uuid()`]
+  id              UUID [pk]
   project_id      UUID [not null, ref: > projects.id]
   job_id          UUID [ref: > transform_jobs.id]
   provider_pr_id  varchar(255) [not null]
+  number          integer [not null, note: 'numéro affiché chez le provider (#42)']
+  branch          varchar(255) [not null, note: 'branche créée pour la PR']
   url             varchar(1024) [not null]
   status          pr_status [not null, default: 'open']
   created_at      timestamptz [not null, default: `now()`]
@@ -206,6 +257,10 @@ Enum subscription_status {
   past_due
   canceled
   trialing
+}
+
+Enum usage_kind {
+  transform
 }
 
 Enum file_source {

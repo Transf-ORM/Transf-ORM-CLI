@@ -1,4 +1,6 @@
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Output, Stdio};
 
 const VERBOSE_SCHEMA: &str = "tests/fixtures/verbose.prisma";
 
@@ -80,10 +82,81 @@ fn cli_mode_runs_commands() {
 }
 
 #[test]
-fn serveur_flag_starts_server() {
-    let output = run(&["--serveur", "--port", "0", "--debug", "info"]);
-    assert!(output.status.success());
-    assert!(stderr(&output).contains("Starting transf-orm server on port 0"));
+fn serveur_flag_serves_health() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_transf-orm"))
+        .args(["--serveur", "--port", "0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the transf-orm binary");
+
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("Listening on http://")
+        .unwrap_or_else(|| panic!("unexpected startup line: {line}"))
+        .to_owned();
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with(r#"{"status":"ok"}"#), "{response}");
+}
+
+#[test]
+fn serveur_host_prints_public_url() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_transf-orm"))
+        .args([
+            "--serveur",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--host",
+            "api.example.test",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run the transf-orm binary");
+
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let listening = lines.next().unwrap().unwrap();
+    let public = lines.next().unwrap().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let port = listening
+        .strip_prefix("Listening on http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("unexpected startup line: {listening}"));
+    assert_eq!(
+        public,
+        format!("Public URL: http://api.example.test:{port}")
+    );
+}
+
+#[test]
+fn invalid_ip_exits_with_2() {
+    let output = run(&["--serveur", "--ip", "not-an-ip"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--ip"));
+}
+
+#[test]
+fn serveur_port_in_use_exits_with_1() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let output = run(&["--serveur", "--port", &port]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("could not start the server"));
 }
 
 #[test]
@@ -106,6 +179,8 @@ fn conflicting_modes_exit_with_2() {
         Some(2)
     );
     assert_eq!(run(&["--port", "0"]).status.code(), Some(2));
+    assert_eq!(run(&["--ip", "127.0.0.1"]).status.code(), Some(2));
+    assert_eq!(run(&["--host", "example.test"]).status.code(), Some(2));
 }
 
 #[test]
@@ -138,6 +213,28 @@ fn verbose_keeps_stdout_unchanged() {
     let verbose = run_in_crate(&["--verbose", "convert", VERBOSE_SCHEMA]);
     assert_eq!(stdout(&plain), stdout(&verbose));
     assert!(stdout(&verbose).trim_start().starts_with('{'));
+}
+
+#[test]
+fn parse_error_points_at_offending_line() {
+    let output = run_in_crate(&[
+        "convert",
+        "--from",
+        "prisma",
+        "tests/fixtures/broken.prisma",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        "\
+parse error: expected a field type, found `}`
+ --> tests/fixtures/broken.prisma:7:8
+  |
+7 |   email
+  |        ^
+"
+    );
 }
 
 #[test]
@@ -174,4 +271,57 @@ fn debug_error_hides_lower_levels() {
     let output = run_in_crate(&["--debug", "error", "convert", VERBOSE_SCHEMA]);
     assert!(output.status.success());
     assert_eq!(stderr(&output), "");
+}
+
+/// Writes a schema whose `@default` is nested `depth` times with `open` /
+/// `close`, and runs `convert` on it.
+fn convert_nested_default(name: &str, depth: usize, open: &str, close: &str) -> Output {
+    let path = std::env::temp_dir().join(format!(
+        "transf-orm-{name}-{depth}-{}.prisma",
+        std::process::id()
+    ));
+    let schema = format!(
+        "model A {{\n  id Int @id\n  x  Int @default({}1{})\n}}\n",
+        open.repeat(depth),
+        close.repeat(depth)
+    );
+    std::fs::write(&path, schema).expect("failed to write the schema");
+    let output = run(&["convert", "--from", "prisma", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).ok();
+    output
+}
+
+/// #210: 10,000 nested lists or calls used to overflow the stack and abort
+/// (exit 134). Depending on the build, pest's own stack guard or the depth
+/// limit of the importer stops first; either way the error is clean.
+#[test]
+fn deeply_nested_attribute_values_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 10_000, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert_eq!(stdout(&output), "");
+        assert!(
+            err.starts_with("schema error: attribute value nested too deeply")
+                || err.starts_with("parse error: stack limit reached"),
+            "{name}: {err}"
+        );
+    }
+}
+
+/// Just above the limit, pest parses the value and the importer rejects it.
+#[test]
+fn attribute_values_above_the_depth_limit_exit_with_1() {
+    for (name, open, close) in [("array", "[", "]"), ("call", "f(", ")")] {
+        let output = convert_nested_default(name, 129, open, close);
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.starts_with(
+                "schema error: attribute value nested too deeply \
+                 (more than 128 levels of lists or function calls)"
+            ),
+            "{name}: {err}"
+        );
+    }
 }
