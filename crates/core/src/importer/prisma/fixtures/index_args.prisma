@@ -1,0 +1,30 @@
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model Product {
+  id           String  @id(length: 10) @db.VarChar(100)
+  code         String  @unique(length: 6, sort: Desc) @db.VarChar(100)
+  name         String  @db.VarChar(255)
+  sku          String  @db.VarChar(100)
+  price        Decimal @db.Decimal(12, 2)
+  defaultPrice Decimal
+
+  @@index([name(sort: Desc, length: 10), sku])
+  @@unique([name(length: 20, sort: Asc), sku(sort: Desc)])
+}
+
+model Composite {
+  first  String @db.VarChar(100)
+  second String @db.VarChar(100)
+
+  @@id([first(length: 10), second(length: 12, sort: Desc)])
+}
+
+model Plain {
+  id   Int    @id
+  name String @unique
+
+  @@index([name])
+}

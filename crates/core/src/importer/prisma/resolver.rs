@@ -11,7 +11,7 @@ use crate::pivot::relation::{
 use crate::pivot::table::{
     Behavior, Column, Index, IndexType, PrimaryKey, Table, UniqueConstraint,
 };
-use crate::pivot::types::{ColumnType, ScalarType};
+use crate::pivot::types::{ColumnType, DbHint, ScalarType};
 use crate::pivot::view::{View, ViewColumn};
 
 // ── Structs ────────────────────────────────────────────────────────────────
@@ -305,49 +305,55 @@ fn build_scalar_table(
     type_aliases: &HashMap<String, RawTypeAlias>,
 ) -> Result<Table, super::super::ImportError> {
     let (db_name, db_schema) = mappers::extract_db_naming(raw);
-    let primary_key = raw.block_attr("id").map(|a| {
-        let cols = mappers::extract_columns_from_attr(a);
-        let name = a.named("map").and_then(|v| v.as_str().map(String::from));
-        PrimaryKey {
-            name,
-            columns: cols,
-        }
-    });
+    let primary_key = raw
+        .block_attr("id")
+        .map(|a| -> Result<PrimaryKey, super::super::ImportError> {
+            let (columns, column_options) = mappers::extract_constraint_columns(a)?;
+            let name = a.named("map").and_then(|v| v.as_str().map(String::from));
+            Ok(PrimaryKey {
+                name,
+                columns,
+                column_options,
+            })
+        })
+        .transpose()?;
     let unique_constraints = raw
         .block_attrs_all("unique")
         .map(|a| {
-            let cols = mappers::extract_columns_from_attr(a);
+            let (columns, column_options) = mappers::extract_constraint_columns(a)?;
             let name = a.named("map").and_then(|v| v.as_str().map(String::from));
-            UniqueConstraint {
+            Ok(UniqueConstraint {
                 name,
-                columns: cols,
-            }
-        })
-        .collect();
-    let mut indexes: Vec<Index> = raw
-        .block_attrs_all("index")
-        .filter_map(|a| {
-            let cols_val = a.named("fields").or_else(|| a.positional(0))?;
-            let index_type = a
-                .named("type")
-                .and_then(|v| v.as_ident())
-                .map(mappers::map_index_type);
-            Some(Index {
-                name: a.named("name").and_then(|n| n.as_str().map(String::from)),
-                columns: mappers::extract_index_columns(cols_val),
-                unique: false,
-                partial: None,
-                index_type,
-                include: Vec::new(),
+                columns,
+                column_options,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, super::super::ImportError>>()?;
+    let mut indexes = Vec::new();
+    for a in raw.block_attrs_all("index") {
+        let Some(cols_val) = a.named("fields").or_else(|| a.positional(0)) else {
+            continue;
+        };
+        let index_type = a
+            .named("type")
+            .and_then(|v| v.as_ident())
+            .map(mappers::map_index_type);
+        indexes.push(Index {
+            name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+            columns: mappers::extract_index_columns(cols_val)?,
+            unique: false,
+            partial: None,
+            index_type,
+            include: Vec::new(),
+        });
+    }
     for a in raw.block_attrs_all("fulltext") {
         let cols_val = a.named("fields").or_else(|| a.positional(0));
         indexes.push(Index {
             name: a.named("name").and_then(|n| n.as_str().map(String::from)),
             columns: cols_val
                 .map(mappers::extract_index_columns)
+                .transpose()?
                 .unwrap_or_default(),
             unique: false,
             partial: None,
@@ -417,12 +423,29 @@ fn build_scalar_table(
                 type_name: effective_base.to_string(),
             }
         };
-        let db_hint = field
+        let native_attr = field
             .attrs
             .iter()
             .chain(alias_attrs.iter())
-            .find(|a| a.path.starts_with("db."))
-            .and_then(|a| mappers::map_db_hint(&a.path, &a.args));
+            .find(|a| a.path.starts_with("db."));
+        let db_hint = native_attr.and_then(|a| mappers::map_db_hint(&a.path, &a.args));
+        if matches!(&scalar, ScalarType::Decimal { .. })
+            && native_attr.is_some_and(|a| matches!(a.path.as_str(), "db.Decimal" | "db.Numeric"))
+            && db_hint.is_none()
+        {
+            return Err(super::super::ImportError::schema(
+                "Decimal precision and scale must be representable as u32",
+            ));
+        }
+        let scalar = match (&scalar, &db_hint) {
+            (ScalarType::Decimal { .. }, Some(DbHint::Numeric { precision, scale })) => {
+                ScalarType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                }
+            }
+            _ => scalar,
+        };
         let default = field
             .attr("default")
             .or_else(|| alias_attrs.iter().find(|a| a.path == "default"))
@@ -446,21 +469,26 @@ fn build_scalar_table(
         let id_attr = field
             .attr("id")
             .or_else(|| alias_attrs.iter().find(|a| a.path == "id"));
-        if id_attr.is_some() && table.primary_key.is_none() {
-            let pk_name = id_attr
-                .and_then(|a| a.named("map"))
-                .and_then(|v| v.as_str().map(String::from));
+        if let Some(attr) = id_attr.filter(|_| table.primary_key.is_none()) {
+            let name = attr.named("map").and_then(|v| v.as_str().map(String::from));
+            let (columns, column_options) =
+                mappers::extract_field_constraint_columns(&field.name, attr)?;
             table.primary_key = Some(PrimaryKey {
-                name: pk_name,
-                columns: vec![field.name.clone()],
+                name,
+                columns,
+                column_options,
             });
         }
-        let has_unique =
-            field.attr("unique").is_some() || alias_attrs.iter().any(|a| a.path == "unique");
-        if has_unique {
+        let unique_attr = field
+            .attr("unique")
+            .or_else(|| alias_attrs.iter().find(|a| a.path == "unique"));
+        if let Some(attr) = unique_attr {
+            let (columns, column_options) =
+                mappers::extract_field_constraint_columns(&field.name, attr)?;
             table.unique_constraints.push(UniqueConstraint {
                 name: None,
-                columns: vec![field.name.clone()],
+                columns,
+                column_options,
             });
         }
         let has_updated_at =
