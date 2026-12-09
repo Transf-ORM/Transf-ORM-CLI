@@ -15,8 +15,8 @@ pub enum ScalarType {
     Float,
     Double,
     Decimal {
-        precision: u8,
-        scale: u8,
+        precision: u32,
+        scale: u32,
     },
     Boolean,
     Date,
@@ -96,8 +96,8 @@ pub enum DbHint {
     /// REAL — alias for single-precision float in PostgreSQL.
     Real,
     Numeric {
-        precision: u8,
-        scale: u8,
+        precision: u32,
+        scale: u32,
     },
     // ── Binary / blob types ────────────────────────────────────────────────
     VarBinary {

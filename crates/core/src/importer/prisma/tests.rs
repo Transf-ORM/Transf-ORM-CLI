@@ -710,3 +710,158 @@ fn nested_attribute_values_above_the_limit_are_a_schema_error() {
         assert_eq!(err.location().map(|l| l.line), Some(3));
     }
 }
+
+#[test]
+fn prisma_index_args_fixture() {
+    let schema = parse_schema(include_str!("fixtures/index_args.prisma")).unwrap();
+    let product = schema.tables.iter().find(|t| t.name == "Product").unwrap();
+    let price = product.columns.iter().find(|c| c.name == "price").unwrap();
+    assert_eq!(
+        price.col_type.scalar,
+        ScalarType::Decimal {
+            precision: 12,
+            scale: 2,
+        }
+    );
+    assert_eq!(
+        price.col_type.db_hint,
+        Some(DbHint::Numeric {
+            precision: 12,
+            scale: 2,
+        })
+    );
+    let default_price = product
+        .columns
+        .iter()
+        .find(|c| c.name == "defaultPrice")
+        .unwrap();
+    assert_eq!(
+        default_price.col_type.scalar,
+        ScalarType::Decimal {
+            precision: 65,
+            scale: 30,
+        }
+    );
+
+    let index = &product.indexes[0];
+    assert_eq!(index.columns[0].column, "name");
+    assert_eq!(index.columns[0].sort, SortDirection::Desc);
+    assert_eq!(index.columns[0].length, Some(10));
+    assert_eq!(index.columns[1].column, "sku");
+    assert_eq!(index.columns[1].sort, SortDirection::Asc);
+    assert_eq!(index.columns[1].length, None);
+
+    let pk = product.primary_key.as_ref().unwrap();
+    assert_eq!(pk.columns, ["id"]);
+    assert_eq!(pk.column_options[0].column, "id");
+    assert_eq!(pk.column_options[0].length, Some(10));
+    assert_eq!(pk.column_options[0].sort, SortDirection::Asc);
+
+    let unique = product
+        .unique_constraints
+        .iter()
+        .find(|u| u.columns == ["name", "sku"])
+        .unwrap();
+    assert_eq!(unique.column_options[0].column, "name");
+    assert_eq!(unique.column_options[0].length, Some(20));
+    assert_eq!(unique.column_options[0].sort, SortDirection::Asc);
+    assert_eq!(unique.column_options[1].column, "sku");
+    assert_eq!(unique.column_options[1].sort, SortDirection::Desc);
+    assert_eq!(unique.column_options[1].length, None);
+
+    let field_unique = product
+        .unique_constraints
+        .iter()
+        .find(|u| u.columns == ["code"])
+        .unwrap();
+    assert_eq!(field_unique.column_options[0].length, Some(6));
+    assert_eq!(field_unique.column_options[0].sort, SortDirection::Desc);
+
+    let composite = schema
+        .tables
+        .iter()
+        .find(|t| t.name == "Composite")
+        .unwrap();
+    let pk = composite.primary_key.as_ref().unwrap();
+    assert_eq!(pk.columns, ["first", "second"]);
+    assert_eq!(pk.column_options[0].column, "first");
+    assert_eq!(pk.column_options[0].length, Some(10));
+    assert_eq!(pk.column_options[1].column, "second");
+    assert_eq!(pk.column_options[1].length, Some(12));
+    assert_eq!(pk.column_options[1].sort, SortDirection::Desc);
+
+    let plain = schema.tables.iter().find(|t| t.name == "Plain").unwrap();
+    assert!(plain
+        .primary_key
+        .as_ref()
+        .unwrap()
+        .column_options
+        .is_empty());
+    assert!(plain.unique_constraints[0].column_options.is_empty());
+    assert_eq!(plain.indexes[0].columns[0].length, None);
+    assert_eq!(plain.indexes[0].columns[0].sort, SortDirection::Asc);
+
+    let json = schema.to_canonical_json().unwrap();
+    assert_eq!(Schema::from_json(&json).unwrap(), schema);
+}
+
+#[test]
+fn prisma_index_args_decimal_large_precision() {
+    let input = r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model Payment {
+          id Int @id
+          amount Decimal @db.Decimal(1000, 256)
+        }
+    "#;
+    let schema = parse_schema(input).unwrap();
+    let amount = &schema.tables[0].columns[1];
+    assert_eq!(
+        amount.col_type.scalar,
+        ScalarType::Decimal {
+            precision: 1000,
+            scale: 256,
+        }
+    );
+    assert_eq!(
+        amount.col_type.db_hint,
+        Some(DbHint::Numeric {
+            precision: 1000,
+            scale: 256,
+        })
+    );
+}
+
+#[test]
+fn prisma_index_args_legacy_json() {
+    use crate::pivot::table::{IndexColumn, PrimaryKey, UniqueConstraint};
+
+    let key_json = serde_json::json!({"name": null, "columns": ["id"]});
+    let key: PrimaryKey = serde_json::from_value(key_json.clone()).unwrap();
+    assert!(key.column_options.is_empty());
+    assert_eq!(serde_json::to_value(key).unwrap(), key_json);
+    let unique: UniqueConstraint = serde_json::from_value(key_json.clone()).unwrap();
+    assert!(unique.column_options.is_empty());
+    assert_eq!(serde_json::to_value(unique).unwrap(), key_json);
+
+    let index_json = serde_json::json!({"column": "id", "sort": "asc", "nulls": null});
+    let column: IndexColumn = serde_json::from_value(index_json.clone()).unwrap();
+    assert_eq!(column.length, None);
+    assert_eq!(serde_json::to_value(column).unwrap(), index_json);
+}
+
+#[test]
+fn prisma_index_args_invalid_values() {
+    for annotation in [
+        "@id(length: -1)",
+        "@id(length: 0)",
+        "@id(length: 4294967296)",
+        "@id(sort: Invalid)",
+    ] {
+        let input = format!("model A {{ id String {annotation} }}");
+        let error = parse_schema(&input).unwrap_err();
+        assert_eq!(error.kind(), crate::importer::ImportErrorKind::Schema);
+    }
+    let error = parse_schema("model A { id Int @id x Decimal @db.Decimal(-1, 2) }").unwrap_err();
+    assert_eq!(error.kind(), crate::importer::ImportErrorKind::Schema);
+}
