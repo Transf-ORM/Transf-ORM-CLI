@@ -3,6 +3,7 @@ use crate::importer::ImportError;
 use crate::pivot::relation::ReferentialAction;
 use crate::pivot::table::{IndexColumn, IndexType, SortDirection};
 use crate::pivot::types::{DbHint, DefaultFn, DefaultValue, LiteralValue, ScalarType};
+use crate::pivot::DatabaseKind;
 
 // ── Duplication helpers ────────────────────────────────────────────────────
 
@@ -29,6 +30,7 @@ fn index_column_with_args(name: &str, args: &[RawArg]) -> Result<IndexColumn, Im
         sort: SortDirection::Asc,
         nulls: None,
         length: None,
+        ops: None,
     };
     for arg in args {
         match arg {
@@ -50,6 +52,7 @@ fn index_column_with_args(name: &str, args: &[RawArg]) -> Result<IndexColumn, Im
                         })?,
                 );
             }
+            RawArg::Named(key, value) if key == "ops" => column.ops = map_index_ops(value),
             _ => {}
         }
     }
@@ -65,6 +68,49 @@ fn extract_one_index_col(v: &RawValue) -> Result<IndexColumn, ImportError> {
     }
 }
 
+/// SQL operator class of a Prisma `ops:` argument.
+///
+/// `raw("gin_trgm_ops")` is kept verbatim. A Prisma identifier is converted to its
+/// SQL name: `JsonbPathOps` → `jsonb_path_ops`, `Int4MinMaxMultiOps` →
+/// `int4_minmax_multi_ops` (digits stay attached, `MinMax` is one word in SQL).
+pub(super) fn map_index_ops(v: &RawValue) -> Option<String> {
+    match v {
+        RawValue::Ident(id) => {
+            let mut sql = String::new();
+            for (i, c) in id.chars().enumerate() {
+                if c.is_ascii_uppercase() {
+                    if i > 0 {
+                        sql.push('_');
+                    }
+                    sql.push(c.to_ascii_lowercase());
+                } else {
+                    sql.push(c);
+                }
+            }
+            Some(sql.replace("min_max", "minmax"))
+        }
+        RawValue::Call(name, args) if name == "raw" => args.iter().find_map(|a| match a {
+            RawArg::Positional(v) => v.as_str().map(String::from),
+            _ => None,
+        }),
+        RawValue::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// SQL name of an `@@index` / `@@fulltext`: `map:` (Prisma 3+), falling back to
+/// `name:` used by older schemas.
+pub(super) fn index_name(attr: &RawAttr) -> Option<String> {
+    attr.named("map")
+        .or_else(|| attr.named("name"))
+        .and_then(|v| v.as_str().map(String::from))
+}
+
+/// `clustered: true` on an index attribute (SQL Server).
+pub(super) fn index_clustered(attr: &RawAttr) -> bool {
+    attr.named("clustered").and_then(RawValue::as_ident) == Some("true")
+}
+
 /// Parses an ordered list of index columns and their arguments.
 pub(super) fn extract_index_columns(v: &RawValue) -> Result<Vec<IndexColumn>, ImportError> {
     match v {
@@ -78,7 +124,12 @@ fn split_constraint_columns(columns: Vec<IndexColumn>) -> (Vec<String>, Vec<Inde
     let names = columns.iter().map(|c| c.column.clone()).collect();
     let options = columns
         .into_iter()
-        .filter(|c| c.sort != SortDirection::Asc || c.length.is_some() || c.nulls.is_some())
+        .filter(|c| {
+            c.sort != SortDirection::Asc
+                || c.length.is_some()
+                || c.nulls.is_some()
+                || c.ops.is_some()
+        })
         .collect();
     (names, options)
 }
@@ -144,112 +195,238 @@ pub(super) fn map_scalar_type(prisma_type: &str) -> Option<ScalarType> {
     })
 }
 
-pub(super) fn map_db_hint(path: &str, args: &[RawArg]) -> Option<DbHint> {
-    let hint = path.strip_prefix("db.")?;
+// ── Native type (`@db.*`) helpers ─────────────────────────────────────────
 
-    // Helper: first positional int argument.
-    let first_int = || -> Option<i64> {
-        args.iter().find_map(|a| match a {
-            RawArg::Positional(v) => v.as_int(),
-            RawArg::Named(_, v) => v.as_int(),
-        })
-    };
+/// First integer argument, positional or named (e.g. `@db.VarChar(255)`).
+fn first_int(args: &[RawArg]) -> Option<i64> {
+    args.iter().find_map(|a| match a {
+        RawArg::Positional(v) | RawArg::Named(_, v) => v.as_int(),
+    })
+}
 
-    // Read precision and scale without truncating large or negative integers.
-    let two_ints = || -> (Option<u32>, Option<u32>) {
-        let read = |name: &str, index: usize| {
-            let named = args.iter().find_map(|a| match a {
-                RawArg::Named(k, v) if k == name => Some(v),
+/// Length argument that may be the `Max` keyword (SQL Server `VARCHAR(MAX)`).
+///
+/// Returns `Some(None)` for `Max`, `Some(Some(n))` for a number and `None` when
+/// the argument is missing.
+fn length_or_max(args: &[RawArg]) -> Option<Option<u32>> {
+    args.iter().find_map(|a| match a {
+        RawArg::Positional(v) | RawArg::Named(_, v) => match v.as_ident() {
+            Some(id) if id.eq_ignore_ascii_case("max") => Some(None),
+            _ => v.as_int().map(|n| Some(n as u32)),
+        },
+    })
+}
+
+/// `(precision, scale)` from positional args, with `precision:` / `scale:` named fallback.
+///
+/// Large or negative integers are not truncated: they give `None`.
+fn precision_scale(args: &[RawArg]) -> (Option<u32>, Option<u32>) {
+    let read = |name: &str, index: usize| {
+        let named = args.iter().find_map(|a| match a {
+            RawArg::Named(k, v) if k == name => Some(v),
+            _ => None,
+        });
+        let positional = args
+            .iter()
+            .filter_map(|a| match a {
+                RawArg::Positional(v) => Some(v),
                 _ => None,
-            });
-            let positional = args
-                .iter()
-                .filter_map(|a| match a {
-                    RawArg::Positional(v) => Some(v),
-                    _ => None,
-                })
-                .nth(index);
-            named
-                .or(positional)
-                .and_then(RawValue::as_int)
-                .and_then(|n| u32::try_from(n).ok())
-        };
-        (read("precision", 0), read("scale", 1))
+            })
+            .nth(index);
+        named
+            .or(positional)
+            .and_then(RawValue::as_int)
+            .and_then(|n| u32::try_from(n).ok())
     };
+    (read("precision", 0), read("scale", 1))
+}
 
-    // Helper: optional precision arg (defaults to 0 when omitted, e.g. `@db.Time`).
-    let precision = || first_int().unwrap_or(0) as u8;
+/// Fractional-seconds precision of a time type, or the database default when omitted.
+///
+/// `@db.Timestamp` without an argument emits `TIMESTAMP`, whose precision is the
+/// engine's default: 0 on MySQL/MariaDB, 7 on SQL Server, 6 elsewhere (PostgreSQL,
+/// CockroachDB).
+fn time_precision(args: &[RawArg], database: &DatabaseKind) -> u8 {
+    first_int(args).map(|n| n as u8).unwrap_or(match database {
+        DatabaseKind::MySql | DatabaseKind::MariaDb => 0,
+        DatabaseKind::MsSql => 7,
+        _ => 6,
+    })
+}
+
+/// Map a Prisma native type attribute (`@db.VarChar(255)`) to a [`DbHint`].
+///
+/// Returns `None` when the attribute is not a `@db.*` one, when a required
+/// argument is missing, or when the native type adds nothing the scalar does not
+/// already say (`@db.Json`, `@db.JsonB`, `@db.Boolean`). Native types with no
+/// pivot equivalent (e.g. MongoDB `@db.ObjectId`) fall back to [`DbHint::Custom`].
+pub(super) fn map_db_hint(path: &str, args: &[RawArg], database: &DatabaseKind) -> Option<DbHint> {
+    let hint = path.strip_prefix("db.")?;
+    let precision = || time_precision(args, database);
 
     Some(match hint {
         // ── String ───────────────────────────────────────────────────────
-        "VarChar" => DbHint::VarChar {
-            length: first_int()? as u32,
+        "VarChar" | "String" => DbHint::VarChar {
+            length: length_or_max(args)?,
         },
         "Char" => DbHint::Char {
-            length: first_int()? as u32,
+            length: first_int(args)? as u32,
+        },
+        "NVarChar" => DbHint::NVarChar {
+            length: length_or_max(args)?,
+        },
+        "NChar" => DbHint::NChar {
+            length: first_int(args)? as u32,
         },
         "Text" => DbHint::Text,
         "TinyText" => DbHint::TinyText,
         "MediumText" => DbHint::MediumText,
         "LongText" => DbHint::LongText,
+        "NText" => DbHint::NText,
+        "Citext" => DbHint::Citext,
+        "CatalogSingleChar" => DbHint::SingleChar,
         // ── Integer ──────────────────────────────────────────────────────
-        "SmallInt" => DbHint::SmallInt,
-        "Int" | "Integer" => DbHint::Int,
-        "BigInt" => DbHint::BigInt,
-        "TinyInt" => DbHint::TinyInt,
-        "MediumInt" => DbHint::MediumInt,
+        "TinyInt" => DbHint::TinyInt { unsigned: false },
+        "UnsignedTinyInt" => DbHint::TinyInt { unsigned: true },
+        "SmallInt" | "Int2" => DbHint::SmallInt { unsigned: false },
+        "UnsignedSmallInt" => DbHint::SmallInt { unsigned: true },
+        "MediumInt" => DbHint::MediumInt { unsigned: false },
+        "UnsignedMediumInt" => DbHint::MediumInt { unsigned: true },
+        "Int" | "Integer" | "Int4" => DbHint::Int { unsigned: false },
+        "UnsignedInt" => DbHint::Int { unsigned: true },
+        "BigInt" | "Int8" => DbHint::BigInt { unsigned: false },
+        "UnsignedBigInt" => DbHint::BigInt { unsigned: true },
         "Year" => DbHint::Year,
-        // ── Float ────────────────────────────────────────────────────────
-        "Float" => DbHint::Float,
-        "DoublePrecision" => DbHint::DoublePrecision,
-        "Real" => DbHint::Real,
+        // ── Float / decimal ──────────────────────────────────────────────
+        "Float" => DbHint::Float {
+            precision: first_int(args).map(|n| n as u8),
+        },
+        "DoublePrecision" | "Double" | "Float8" => DbHint::DoublePrecision,
+        "Real" | "Float4" => DbHint::Real,
         "Decimal" | "Numeric" => {
-            let (p, s) = two_ints();
+            let (p, s) = precision_scale(args);
             DbHint::Numeric {
                 precision: p?,
                 scale: s?,
             }
         }
+        "Money" => DbHint::Money,
+        "SmallMoney" => DbHint::SmallMoney,
         // ── Binary / blob ─────────────────────────────────────────────────
         "VarBinary" => DbHint::VarBinary {
-            length: first_int()? as u32,
+            length: length_or_max(args)?,
         },
         "Binary" => DbHint::Binary {
-            length: first_int()? as u32,
+            length: first_int(args)? as u32,
         },
         "TinyBlob" => DbHint::TinyBlob,
         "Blob" => DbHint::Blob,
         "MediumBlob" => DbHint::MediumBlob,
         "LongBlob" => DbHint::LongBlob,
-        "ByteA" => DbHint::ByteA,
+        "Image" => DbHint::Image,
+        "ByteA" | "Bytes" => DbHint::ByteA,
         "Bit" | "VarBit" => DbHint::Bit {
-            length: first_int().map(|n| n as u32),
+            length: first_int(args).map(|n| n as u32),
         },
         // ── Date / time ──────────────────────────────────────────────────
         "Date" => DbHint::Date,
         "Time" => DbHint::Time {
             precision: precision(),
         },
+        "Timetz" => DbHint::Timetz,
         "DateTime" => DbHint::DateTime {
+            precision: datetime_precision(args, database),
+        },
+        "DateTime2" => DbHint::DateTime2 {
+            precision: precision(),
+        },
+        "SmallDateTime" => DbHint::SmallDateTime,
+        "DateTimeOffset" => DbHint::DateTimeOffset {
             precision: precision(),
         },
         "Timestamp" => DbHint::Timestamp {
             precision: precision(),
         },
         "Timestamptz" => DbHint::Timestamptz,
-        "Timetz" => DbHint::Timetz,
         "Interval" => DbHint::Interval,
-        // ── PostgreSQL-specific ───────────────────────────────────────────
+        // ── Types the scalar already describes fully ──────────────────────
+        "Json" | "JsonB" | "Boolean" => return None,
+        // ── Identifiers / network / misc ──────────────────────────────────
         "Uuid" => DbHint::Uuid,
+        "UniqueIdentifier" => DbHint::UniqueIdentifier,
         "Inet" => DbHint::Inet,
         "Cidr" => DbHint::Cidr,
         "Xml" => DbHint::Xml,
-        "Money" => DbHint::Money,
         "Oid" => DbHint::Oid,
         other => DbHint::Custom {
             type_expr: other.to_string(),
         },
     })
+}
+
+/// Precision of `@db.DateTime`: SQL Server's legacy `DATETIME` is fixed at
+/// 1/300 s (stored as 3); MySQL `DATETIME(n)` follows [`time_precision`].
+fn datetime_precision(args: &[RawArg], database: &DatabaseKind) -> u8 {
+    match database {
+        DatabaseKind::MsSql => 3,
+        _ => time_precision(args, database),
+    }
+}
+
+/// Refine the scalar derived from the Prisma base type with its `@db.*` attribute.
+///
+/// The pivot's scalar must never contradict the native type: `DateTime @db.Date`
+/// is a `Date`, `Decimal @db.Decimal(12, 2)` a `Decimal { 12, 2 }`, `Json @db.JsonB`
+/// a `JsonB`. Only combinations Prisma accepts for that base type are refined;
+/// anything else returns `base` unchanged.
+pub(super) fn refine_scalar(
+    base: ScalarType,
+    path: &str,
+    args: &[RawArg],
+    database: &DatabaseKind,
+) -> ScalarType {
+    let Some(native) = path.strip_prefix("db.") else {
+        return base;
+    };
+    let precision = || time_precision(args, database);
+    match (&base, native) {
+        (ScalarType::Timestamp { .. }, "Date") => ScalarType::Date,
+        (ScalarType::Timestamp { .. }, "Time") => ScalarType::Time {
+            precision: precision(),
+            with_timezone: false,
+        },
+        (ScalarType::Timestamp { .. }, "Timetz") => ScalarType::Time {
+            precision: precision(),
+            with_timezone: true,
+        },
+        (ScalarType::Timestamp { .. }, "Timestamp") => ScalarType::Timestamp {
+            precision: precision(),
+            with_timezone: false,
+        },
+        (ScalarType::Timestamp { .. }, "Timestamptz" | "DateTimeOffset") => ScalarType::Timestamp {
+            precision: precision(),
+            with_timezone: true,
+        },
+        (ScalarType::Timestamp { .. }, "DateTime") => ScalarType::DateTime {
+            precision: datetime_precision(args, database),
+        },
+        (ScalarType::Timestamp { .. }, "DateTime2") => ScalarType::DateTime {
+            precision: precision(),
+        },
+        (ScalarType::Timestamp { .. }, "SmallDateTime") => ScalarType::DateTime { precision: 0 },
+        (ScalarType::Decimal { .. }, "Decimal" | "Numeric") => match precision_scale(args) {
+            (Some(precision), Some(scale)) => ScalarType::Decimal { precision, scale },
+            _ => base,
+        },
+        (ScalarType::Json, "JsonB") => ScalarType::JsonB,
+        (ScalarType::Int, "SmallInt" | "Int2") => ScalarType::SmallInt,
+        (ScalarType::Double, "Real" | "Float4") => ScalarType::Float,
+        (ScalarType::String, "Uuid" | "UniqueIdentifier") => ScalarType::Uuid,
+        (ScalarType::String, "Inet") => ScalarType::Inet,
+        (ScalarType::String, "Cidr") => ScalarType::Cidr,
+        (ScalarType::String, "Xml") => ScalarType::Xml,
+        _ => base,
+    }
 }
 
 pub(super) fn map_default_value(v: &RawValue) -> Option<DefaultValue> {

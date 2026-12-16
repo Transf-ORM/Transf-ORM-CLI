@@ -13,6 +13,7 @@ Les membres de l'équipe y sont désignés **uniquement par leur pseudo GitHub**
 | [`architecture/`](architecture) | [`architecture.svg`](architecture/architecture.svg) | Diagramme d'architecture v1 : composants, flux, dépendances externes, points de défaillance, alternatives écartées |
 | [`database/`](database) | [`er-database.svg`](database/er-database.svg) | Modèle entité-association de la base du serveur |
 | | [`transf-orm-schema.dbml`](database/transf-orm-schema.dbml) | Schéma de la base du serveur en DBML (à coller sur dbdiagram.io) |
+| [`veille/`](veille) | [`README.md`](veille/README.md), [`journal.md`](veille/journal.md) | Fonctionnement de la veille technologique (une proposition par membre toutes les deux semaines) et journal des ressources validées |
 | [`probleme-dur/`](probleme-dur) | [`mesure-import-prisma.md`](probleme-dur/mesure-import-prisma.md) | Mesure de l'import Prisma sur `test.prisma` : taux de préservation, pertes, critères du problème dur |
 | [`suivi-mentor/`](suivi-mentor) | `suivi-rdv-N.md` | Comptes rendus d'avancement préparés pour chaque rendez-vous mentor |
 | [`plan-action/`](plan-action) | [`plan-action-eip.md`](plan-action/plan-action-eip.md) | Plan d'action EIP initial (contexte, jalons, sujets non techniques) |

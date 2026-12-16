@@ -6,18 +6,38 @@ Thank you for your interest in contributing to Transf-ORM-CLI! We welcome contri
 
 - [Getting Started](#getting-started)
 - [Development Setup](#development-setup)
+- [Workflow](#workflow)
+- [Creating an Issue](#creating-an-issue)
 - [Making Changes](#making-changes)
 - [Testing](#testing)
 - [Submitting Changes](#submitting-changes)
-  - [Review Rules](#review-rules)
+- [Review Criteria](#review-criteria)
 - [Code Guidelines](#code-guidelines)
 - [Reporting Issues](#reporting-issues)
+- [Security Issues](#security-issues)
+- [License](#license)
 
 ## Getting Started
 
-1. **Fork the repository** - Click the "Fork" button on GitHub
-2. **Clone your fork** - `git clone https://github.com/YOUR-USERNAME/Transf-ORM-CLI.git`
-3. **Add upstream remote** - `git remote add upstream https://github.com/Transf-ORM/Transf-ORM-CLI.git`
+### Internal Contributors
+
+Team members with repository write access work directly in the main repository. Do not fork it for internal tasks.
+
+```bash
+git clone https://github.com/Transf-ORM/Transf-ORM-CLI.git
+cd Transf-ORM-CLI
+git switch dev
+git pull --ff-only origin dev
+```
+
+### External Contributors
+
+1. **Fork the repository** - Click the "Fork" button on GitHub.
+2. **Clone your fork** - `git clone https://github.com/YOUR-USERNAME/Transf-ORM-CLI.git`.
+3. **Add the upstream remote** - `git remote add upstream https://github.com/Transf-ORM/Transf-ORM-CLI.git`.
+4. **Fetch the development branch** - `git fetch upstream dev`.
+
+External contributors push their work to their fork (`origin`) and propose a pull request targeting the project's `dev` branch.
 
 ## Development Setup
 
@@ -29,9 +49,9 @@ Thank you for your interest in contributing to Transf-ORM-CLI! We welcome contri
 
 ### Setting up your environment
 
+After cloning the repository as described above:
+
 ```bash
-# Clone and navigate to the project
-git clone https://github.com/YOUR-USERNAME/Transf-ORM-CLI.git
 cd Transf-ORM-CLI
 
 # Build the project
@@ -47,16 +67,58 @@ cargo fmt --check
 cargo clippy
 ```
 
+## Workflow
+
+Every development task is tracked in a GitHub issue and, for internal work, in GitHub Projects.
+
+- **One branch = one issue.** Keep each branch and pull request focused on a single issue.
+- Internal contributors create branches from `dev` and push them directly to `origin` (the main repository).
+- Feature, bug-fix, documentation, and refactor pull requests target `dev`.
+- Every pull request to `dev` must be reviewed and approved by someone other than its author.
+- Changes reach `main` through a pull request from `dev` to `main`, reviewed and approved by `nitrached`.
+- Do not merge a pull request until its acceptance criteria, verification steps, and required checks have passed.
+
+For the full process, see the [Issue Creation Process wiki page](https://github.com/Transf-ORM/Transf-ORM-CLI/wiki/Issue-Process).
+
+## Creating an Issue
+
+1. **Check for duplicates** in [GitHub Issues](https://github.com/Transf-ORM/Transf-ORM-CLI/issues).
+2. **Choose the appropriate issue template:** `[BUG]`, `[FEATURE]`, `[REFACTOR]`, `[DOC]`, or `[DESIGN]`.
+3. **Write a specific title and description** explaining the problem, context, and proposed change. Include reproduction steps and environment details for bugs.
+4. **List dependencies** using issue references (for example, `Blocked by: #42`), or leave the field empty if there are none.
+5. **Add measurable acceptance criteria** using `- [ ]` checkboxes. Each criterion must be verifiable by a reviewer.
+6. **Provide a verification guide** in the issue or associated pull request, including prerequisites (if any), steps or commands, and the expected results. Follow the guide from the PR branch to validate the change.
+7. **Assign and track the issue** in GitHub Projects when applicable.
+
+Never report security vulnerabilities in public issues; use the [Security Policy](SECURITY.md).
+
 ## Making Changes
 
-1. **Create a feature branch** - `git checkout -b feature/your-feature-name`
-2. **Make your changes** - Follow the code guidelines below
-3. **Keep commits clean** - Use clear, descriptive commit messages
-4. **Keep your branch updated** - `git rebase upstream/main`
+### Internal Contributors
+
+1. Start from an up-to-date `dev` branch:
+
+   ```bash
+   git switch dev
+   git pull --ff-only origin dev
+   git switch -c feature/123-short-description
+   ```
+
+2. Make changes only for the issue associated with your branch.
+3. Keep commits clean and descriptive, following the conventions below.
+4. When needed, update your branch from `origin/dev` rather than from `main`.
+
+### External Contributors
+
+1. Fetch the latest development branch: `git fetch upstream dev`.
+2. Create your issue branch from it: `git switch -c feature/123-short-description upstream/dev`.
+3. Make focused changes and commit them.
+4. When needed, update your work against the development branch: `git rebase upstream/dev`.
+5. Push your branch to your fork (`origin`) and open a PR against the project's `dev` branch.
 
 ## Testing
 
-All contributions must include tests. Before submitting:
+Code contributions must include relevant tests. Documentation-only changes should have their content, links, and examples checked. Before submitting code changes:
 
 ```bash
 # Run all tests
@@ -67,50 +129,64 @@ cargo test -- --nocapture
 
 # Test a specific module
 cargo test module_name
+
+# Check formatting and lints
+cargo fmt --check
+cargo clippy
 ```
+
+Include any issue-specific test steps in the verification guide, with their expected results.
 
 ## Submitting Changes
 
-1. **Push to your fork** - `git push origin feature/your-feature-name`
-2. **Create a Pull Request** - Go to GitHub and click "New Pull Request"
-3. **Fill in the PR template** - Provide a clear description of your changes
-4. **Wait for review** - Maintainers will review your contribution
+1. **Push your branch** - Internal contributors push to the main repository (`origin`); external contributors push to their fork (`origin`).
+2. **Create a Pull Request** - Select the main repository's `dev` branch as the target.
+3. **Fill in the PR template** - Describe what changed and why, select the type of change, and reference the related issue.
+4. **Provide verification steps** - State the commands or manual checks and their expected results in the issue or PR.
+5. **Request a review** - Address feedback and wait for approval before merging.
 
 ### PR Guidelines
 
-- Link related issues with `Closes #issue-number`
-- Provide a clear description of what and why you changed
+- Link the related issue with `Closes #issue-number`.
+- Provide a clear description of what and why you changed.
 - Define **Acceptance Criteria** with checkboxes:
 
   ```markdown
   ## Acceptance Criteria
-  
+
   - [ ] Criterion 1
   - [ ] Criterion 2
   - [ ] Criterion 3
   ```
 
-- Keep PRs focused on a single feature or fix
-- Ensure all CI checks pass
-
-### Review Rules
-
-Every PR needs an approving review before it is merged:
-
-- **into `dev`**: one review by someone other than the PR author;
-- **into `main`**: review by the maintainer in charge of releases.
-
-Reviewers check that the PR follows its template (and actually verify what the description
-claims was changed), that the code is readable and documented with rustdoc, that the branch
-solves a single issue, that it is tested, and that it works when following the verification
-guide given in the issue or PR.
-
-These rules come from the team's organisation agreement:
-[`EIP/organisation/organisation-equipe.md`](EIP/organisation/organisation-equipe.md) (in French).
+- Keep PRs focused on a single issue.
+- Ensure all required CI checks pass.
 
 ### What are Acceptance Criteria?
 
 Acceptance Criteria are clear, testable conditions that must be met for the PR to be considered complete. They help reviewers understand exactly what the PR accomplishes.
+
+## Review Criteria
+
+Every pull request must be reviewed before merging:
+
+- **Into `dev`:** approval from at least one reviewer other than the author.
+- **From `dev` into `main`:** review and approval by `nitrached`.
+
+Reviewers must check the actual changes rather than relying on the PR author's claims:
+
+- [ ] Every relevant point in the PR template is completed and verified (description, type of change, related issue, acceptance criteria).
+- [ ] The implementation matches the PR description and all acceptance criteria.
+- [ ] The branch solves one issue only, without unrelated changes.
+- [ ] The code is readable and follows the project's conventions.
+- [ ] Public Rust items have appropriate rustdoc documentation.
+- [ ] Relevant tests and required CI checks pass.
+- [ ] Documentation is updated where necessary.
+- [ ] The reviewer has followed the verification guide on the PR branch and confirmed the expected results.
+
+Request changes when any requirement is not met. The author must address blocking feedback before the PR is approved and merged.
+
+These rules follow the [team organisation agreement](EIP/organisation/organisation-equipe.md) (in French).
 
 ## Code Guidelines
 
@@ -158,14 +234,14 @@ pub fn my_function(param1: Type, param2: Type) -> ReturnType {
     // implementation
 }
 ```
- 
+
 ### Notes on the format
- 
-- `@brief` → simply the first line of the comment (rustdoc automatically treats the first sentence as the summary)
-- `@param` → `# Arguments` section with bullet points
-- `@return` → `# Returns` section
-- `@note` → can become `# Panics`, `# Errors`, or a free-form note depending on context
-- `@example` → `# Examples` section; code inside it is **automatically tested** by `cargo test` (doctest) — so prefer examples that actually compile and run
+
+- `@brief` -> simply the first line of the comment (rustdoc automatically treats the first sentence as the summary)
+- `@param` -> `# Arguments` section with bullet points
+- `@return` -> `# Returns` section
+- `@note` -> can become `# Panics`, `# Errors`, or a free-form note depending on context
+- `@example` -> `# Examples` section; code inside it is **automatically tested** by `cargo test` (doctest) - so prefer examples that actually compile and run
 - The `# Arguments`, `# Returns`, etc. sections are a community convention (not enforced by the compiler), but this is the standard followed by the stdlib and most published crates
 
 ### Commit Messages
@@ -252,6 +328,8 @@ Found a bug? Here's how to report it:
    - Steps to reproduce
    - Expected vs actual behavior
    - Your environment (OS, Rust version, etc.)
+
+For the complete process, see [Creating an Issue](#creating-an-issue).
 
 ## Security Issues
 

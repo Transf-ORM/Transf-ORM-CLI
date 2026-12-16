@@ -54,9 +54,14 @@ pub struct IndexColumn {
     pub column: String,
     pub sort: SortDirection,
     pub nulls: Option<NullsPosition>,
-    /// Prefix length for databases supporting partial-column indexes (e.g. MySQL).
+    /// Prefix length: only the first `n` characters/bytes are indexed
+    /// (MySQL `INDEX (title(10))`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u32>,
+    /// SQL operator class used for this column (PostgreSQL `jsonb_path_ops`,
+    /// `gin_trgm_ops`…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops: Option<String>,
 }
 
 /// Index access method used by the database engine.
@@ -95,6 +100,14 @@ pub struct Index {
     /// Useful for covering indexes — the included columns satisfy queries without
     /// a heap fetch but are not part of the sort key.
     pub include: Vec<String>,
+    /// SQL Server `CLUSTERED` index (rows are stored in index order). `false` is the
+    /// default nonclustered index.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clustered: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Unique constraint on a set of columns.
@@ -142,17 +155,25 @@ pub enum Behavior {
 /// - **TablePerClass**: each concrete class has its own table with all inherited columns.
 /// - **ConcreteTable**: like TablePerClass, but abstract classes also have a table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "strategy", rename_all = "camelCase")]
+#[serde(
+    tag = "strategy",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Inheritance {
     SingleTable {
+        #[serde(alias = "discriminator_column")] // key written by pivot 1.0.0
         discriminator_column: String,
         /// Value in the discriminator column that identifies rows of this class.
+        #[serde(alias = "discriminator_value")] // key written by pivot 1.0.0
         discriminator_value: Option<String>,
     },
     TablePerClass {
+        #[serde(alias = "parent_table")] // key written by pivot 1.0.0
         parent_table: Option<String>,
     },
     ConcreteTable {
+        #[serde(alias = "parent_table")] // key written by pivot 1.0.0
         parent_table: Option<String>,
     },
 }

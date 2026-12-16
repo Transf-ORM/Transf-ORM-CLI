@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::ast::{RawAttr, RawModel, RawTypeAlias, RawValue};
+use super::ast::{RawAttr, RawField, RawModel, RawTypeAlias, RawValue};
 use super::behaviors;
 use super::mappers;
 
@@ -11,8 +11,9 @@ use crate::pivot::relation::{
 use crate::pivot::table::{
     Behavior, Column, Index, IndexType, PrimaryKey, Table, UniqueConstraint,
 };
-use crate::pivot::types::{ColumnType, DbHint, ScalarType};
+use crate::pivot::types::{ColumnType, ScalarType};
 use crate::pivot::view::{View, ViewColumn};
+use crate::pivot::DatabaseKind;
 
 // ── Structs ────────────────────────────────────────────────────────────────
 struct RelInfo {
@@ -118,6 +119,7 @@ pub(super) fn resolve_models(
     model_names: &HashSet<String>,
     enum_names: &HashSet<String>,
     type_aliases: &HashMap<String, RawTypeAlias>,
+    database: &DatabaseKind,
 ) -> Result<Vec<Table>, super::super::ImportError> {
     let mut rel_infos: Vec<RelInfo> = Vec::new();
     let mut implicit_m2m: Vec<(String, String, Option<String>)> = Vec::new();
@@ -126,22 +128,13 @@ pub(super) fn resolve_models(
             if !model_names.contains(&field.base_type) {
                 continue;
             }
-            if let Some(rel_attr) = field.attr("relation") {
-                let owner_cols = rel_attr
-                    .named("fields")
-                    .map(RawValue::as_string_array)
-                    .unwrap_or_default();
-                if owner_cols.is_empty() {
-                    continue;
-                }
-                let rel_name = rel_attr
-                    .named("name")
-                    .and_then(|v| v.as_str().map(String::from))
-                    .or_else(|| {
-                        rel_attr
-                            .positional(0)
-                            .and_then(|v| v.as_str().map(String::from))
-                    });
+            let rel_attr = field.attr("relation");
+            let rel_name = rel_attr.and_then(relation_name);
+            let owner_cols = rel_attr
+                .and_then(|a| a.named("fields"))
+                .map(RawValue::as_string_array)
+                .unwrap_or_default();
+            if let Some(rel_attr) = rel_attr.filter(|_| !owner_cols.is_empty()) {
                 rel_infos.push(RelInfo {
                     owner: raw.name.clone(),
                     target: field.base_type.clone(),
@@ -163,36 +156,17 @@ pub(super) fn resolve_models(
                         .named("map")
                         .and_then(|v| v.as_str().map(String::from)),
                 });
-            } else if field.is_array {
-                let other = raw_models.iter().find(|m| m.name == field.base_type);
-                let other_is_array = other
-                    .map(|m| {
-                        m.fields
-                            .iter()
-                            .any(|f| f.base_type == raw.name && f.is_array)
-                    })
-                    .unwrap_or(false);
-                let other_has_fk = other
-                    .map(|m| {
-                        m.fields.iter().any(|f| {
-                            f.base_type == raw.name
-                                && f.attr("relation")
-                                    .map(|a| a.named("fields").is_some())
-                                    .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                if other_is_array && !other_has_fk {
-                    let mut pair = [raw.name.clone(), field.base_type.clone()];
-                    pair.sort();
-                    let rel_name = field
-                        .attr("relation")
-                        .and_then(|a| a.named("name").or_else(|| a.positional(0)))
-                        .and_then(|v| v.as_str().map(String::from));
-                    let key = (pair[0].clone(), pair[1].clone(), rel_name);
-                    if !implicit_m2m.contains(&key) {
-                        implicit_m2m.push(key);
-                    }
+            } else if field.is_array && has_list_back_field(raw, field, &rel_name, &raw_models) {
+                // Implicit many-to-many: both sides are lists and neither
+                // declares `fields:`. The back field is matched on the
+                // relation name, so a named M2M is found even when the same
+                // two models also share a one-to-many.
+                let mut pair = [raw.name.clone(), field.base_type.clone()];
+                pair.sort();
+                let [a, b] = pair;
+                let key = (a, b, rel_name);
+                if !implicit_m2m.contains(&key) {
+                    implicit_m2m.push(key);
                 }
             }
         }
@@ -200,7 +174,8 @@ pub(super) fn resolve_models(
     raw_models
         .iter()
         .map(|raw| {
-            let mut table = build_scalar_table(raw, model_names, enum_names, type_aliases)?;
+            let mut table =
+                build_scalar_table(raw, model_names, enum_names, type_aliases, database)?;
             for ri in rel_infos.iter().filter(|r| r.owner == raw.name) {
                 table.foreign_keys.push(ForeignKey {
                     name: ri.fk_name.clone(),
@@ -215,35 +190,7 @@ pub(super) fn resolve_models(
                 .iter()
                 .filter(|r| r.owner == raw.name || r.target == raw.name)
             {
-                let is_owner = ri.owner == raw.name;
-                let other_name = if is_owner { &ri.target } else { &ri.owner };
-                let back_field = raw_models
-                    .iter()
-                    .find(|m| &m.name == other_name)
-                    .and_then(|m| {
-                        m.fields.iter().find(|f| {
-                            if f.base_type != raw.name {
-                                return false;
-                            }
-                            let f_rel_name = f
-                                .attr("relation")
-                                .and_then(|a| a.named("name").or_else(|| a.positional(0)))
-                                .and_then(|v| v.as_str());
-                            match (ri.rel_name.as_deref(), f_rel_name) {
-                                (Some(rn), Some(fn_)) => rn == fn_,
-                                (None, None) => true,
-                                _ => false,
-                            }
-                        })
-                    });
-                let back_is_array = back_field.map(|f| f.is_array).unwrap_or(true);
-                let kind = if back_is_array {
-                    RelationKind::OneToMany
-                } else {
-                    RelationKind::OneToOne {
-                        owner_table: ri.owner.clone(),
-                    }
-                };
+                let kind = relation_kind(ri, &raw_models);
                 table.relations.push(Relation {
                     name: ri.rel_name.clone(),
                     kind,
@@ -269,7 +216,7 @@ pub(super) fn resolve_models(
                     name: rel_name.clone(),
                     kind: RelationKind::ManyToMany {
                         junction: JunctionTable {
-                            table: format!("_{}To{}", a, b),
+                            table: implicit_junction_name(a, b, rel_name.as_deref()),
                             from_column: "A".to_string(),
                             to_column: "B".to_string(),
                         },
@@ -290,11 +237,88 @@ pub(super) fn resolve_models(
         .collect()
 }
 
+/// Relation name of a `@relation` attribute: `name:` or the first positional
+/// string (`@relation("Likes")`).
+fn relation_name(attr: &RawAttr) -> Option<String> {
+    attr.named("name")
+        .or_else(|| attr.positional(0))
+        .and_then(|v| v.as_str().map(String::from))
+}
+
+/// Whether the model referenced by the list field `field` of `model` has a
+/// list field back to `model` with the same relation name (an implicit
+/// many-to-many). In a self-relation, `field` itself is not its own back field.
+fn has_list_back_field(
+    model: &RawModel,
+    field: &RawField,
+    rel_name: &Option<String>,
+    raw_models: &[RawModel],
+) -> bool {
+    raw_models
+        .iter()
+        .find(|m| m.name == field.base_type)
+        .is_some_and(|other| {
+            other.fields.iter().any(|f| {
+                f.base_type == model.name
+                    && f.is_array
+                    && !(other.name == model.name && f.name == field.name)
+                    && f.attr("relation").and_then(relation_name) == *rel_name
+            })
+        })
+}
+
+/// Name of the table Prisma creates for an implicit many-to-many between `a`
+/// and `b` (sorted): `_{RelationName}` when the relation is named,
+/// `_{A}To{B}` otherwise.
+fn implicit_junction_name(a: &str, b: &str, rel_name: Option<&str>) -> String {
+    match rel_name {
+        Some(name) => format!("_{name}"),
+        None => format!("_{a}To{b}"),
+    }
+}
+
+/// Cardinality of the relation described by `ri`, the same on both sides.
+///
+/// It is read from the back field: the field of the referenced model
+/// (`ri.target`) that points back to the FK owner without declaring
+/// `fields:`, with the same relation name. `User.posts Post[]` (a list) makes
+/// `Post.author` a one-to-many; `User.profile Profile?` makes `Profile.user` a
+/// one-to-one. Excluding the fields that declare `fields:` keeps a
+/// self-relation (`Comment.parent` / `Comment.replies`) from matching its own
+/// FK side. Without a back field, the relation is treated as one-to-many.
+fn relation_kind(ri: &RelInfo, raw_models: &[RawModel]) -> RelationKind {
+    let back_field = raw_models
+        .iter()
+        .find(|m| m.name == ri.target)
+        .and_then(|m| {
+            m.fields.iter().find(|f| {
+                if f.base_type != ri.owner {
+                    return false;
+                }
+                let rel_attr = f.attr("relation");
+                if rel_attr.is_some_and(|a| a.named("fields").is_some()) {
+                    return false;
+                }
+                let f_rel_name = rel_attr
+                    .and_then(|a| a.named("name").or_else(|| a.positional(0)))
+                    .and_then(|v| v.as_str());
+                f_rel_name == ri.rel_name.as_deref()
+            })
+        });
+    match back_field {
+        Some(f) if !f.is_array => RelationKind::OneToOne {
+            owner_table: ri.owner.clone(),
+        },
+        _ => RelationKind::OneToMany,
+    }
+}
+
 fn build_scalar_table(
     raw: &RawModel,
     model_names: &HashSet<String>,
     enum_names: &HashSet<String>,
     type_aliases: &HashMap<String, RawTypeAlias>,
+    database: &DatabaseKind,
 ) -> Result<Table, super::super::ImportError> {
     let (db_name, db_schema) = mappers::extract_db_naming(raw);
     let primary_key = raw
@@ -331,18 +355,19 @@ fn build_scalar_table(
             .and_then(|v| v.as_ident())
             .map(mappers::map_index_type);
         indexes.push(Index {
-            name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+            name: mappers::index_name(a),
             columns: mappers::extract_index_columns(cols_val)?,
             unique: false,
             partial: None,
             index_type,
             include: Vec::new(),
+            clustered: mappers::index_clustered(a),
         });
     }
     for a in raw.block_attrs_all("fulltext") {
         let cols_val = a.named("fields").or_else(|| a.positional(0));
         indexes.push(Index {
-            name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+            name: mappers::index_name(a),
             columns: cols_val
                 .map(mappers::extract_index_columns)
                 .transpose()?
@@ -353,6 +378,7 @@ fn build_scalar_table(
                 name: "fulltext".to_string(),
             }),
             include: Vec::new(),
+            clustered: mappers::index_clustered(a),
         });
     }
     let mut metadata = OrmMetadata {
@@ -420,7 +446,13 @@ fn build_scalar_table(
             .iter()
             .chain(alias_attrs.iter())
             .find(|a| a.path.starts_with("db."));
-        let db_hint = native_attr.and_then(|a| mappers::map_db_hint(&a.path, &a.args));
+        let (scalar, db_hint) = match native_attr {
+            Some(a) => (
+                mappers::refine_scalar(scalar, &a.path, &a.args, database),
+                mappers::map_db_hint(&a.path, &a.args, database),
+            ),
+            None => (scalar, None),
+        };
         if matches!(&scalar, ScalarType::Decimal { .. })
             && native_attr.is_some_and(|a| matches!(a.path.as_str(), "db.Decimal" | "db.Numeric"))
             && db_hint.is_none()
@@ -429,15 +461,6 @@ fn build_scalar_table(
                 "Decimal precision and scale must be representable as u32",
             ));
         }
-        let scalar = match (&scalar, &db_hint) {
-            (ScalarType::Decimal { .. }, Some(DbHint::Numeric { precision, scale })) => {
-                ScalarType::Decimal {
-                    precision: *precision,
-                    scale: *scale,
-                }
-            }
-            _ => scalar,
-        };
         let default = field
             .attr("default")
             .or_else(|| alias_attrs.iter().find(|a| a.path == "default"))
@@ -478,7 +501,7 @@ fn build_scalar_table(
             let (columns, column_options) =
                 mappers::extract_field_constraint_columns(&field.name, attr)?;
             table.unique_constraints.push(UniqueConstraint {
-                name: None,
+                name: attr.named("map").and_then(|v| v.as_str().map(String::from)),
                 columns,
                 column_options,
             });
