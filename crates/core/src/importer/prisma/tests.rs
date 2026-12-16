@@ -500,6 +500,8 @@ fn parse_full_test_schema() {
         .find(|i| i.columns.iter().any(|c| c.column == "createdAt"))
         .unwrap();
     assert_eq!(user_idx.columns[0].sort, SortDirection::Desc);
+    // @@index(map: ...) keeps the SQL name (#234)
+    assert_eq!(user_idx.name.as_deref(), Some("idx_users_created_at"));
     // @db.Decimal(12, 2) on User.balance
     let balance = user.columns.iter().find(|c| c.name == "balance").unwrap();
     assert_eq!(
@@ -915,6 +917,98 @@ fn nested_attribute_values_above_the_limit_are_a_schema_error() {
     }
 }
 
+// ── Index names and arguments (#234) ────────────────────────────────────────
+
+/// Parse a model `M` with the given body under the given provider and return its indexes.
+fn indexes(provider: &str, body: &str) -> Vec<crate::pivot::table::Index> {
+    let input = format!(
+        "datasource db {{ provider = \"{provider}\" url = env(\"DATABASE_URL\") }}\nmodel M {{\n  id Int @id\n{body}\n}}\n"
+    );
+    parse_schema(&input).unwrap().tables[0].indexes.clone()
+}
+
+#[test]
+fn index_name_comes_from_map() {
+    let idx = indexes("postgresql", "a Int\n@@index([a], map: \"idx_a\")");
+    assert_eq!(idx[0].name.as_deref(), Some("idx_a"));
+}
+
+#[test]
+fn index_name_falls_back_to_name_and_map_wins() {
+    let idx = indexes("postgresql", "a Int\n@@index([a], name: \"old_a\")");
+    assert_eq!(idx[0].name.as_deref(), Some("old_a"));
+    let idx = indexes(
+        "postgresql",
+        "a Int\n@@index([a], name: \"old_a\", map: \"idx_a\")",
+    );
+    assert_eq!(idx[0].name.as_deref(), Some("idx_a"));
+    let idx = indexes("postgresql", "a Int\n@@index([a])");
+    assert_eq!(idx[0].name, None);
+}
+
+#[test]
+fn fulltext_name_comes_from_map() {
+    let idx = indexes(
+        "mysql",
+        "title String\nbody String\n@@fulltext([title, body], map: \"ft_idx\")",
+    );
+    assert_eq!(idx[0].name.as_deref(), Some("ft_idx"));
+}
+
+#[test]
+fn index_column_prefix_length() {
+    let idx = indexes(
+        "mysql",
+        "title String\n@@index([title(length: 10, sort: Desc)])",
+    );
+    assert_eq!(idx[0].columns[0].length, Some(10));
+    assert_eq!(idx[0].columns[0].sort, SortDirection::Desc);
+}
+
+#[test]
+fn index_column_operator_class() {
+    let idx = indexes(
+        "postgresql",
+        "data Json\nname String\nn Int\n@@index([data(ops: JsonbPathOps)], type: Gin)\n@@index([name(ops: raw(\"gin_trgm_ops\"))], type: Gin)\n@@index([n(ops: Int4MinMaxMultiOps)], type: Brin)",
+    );
+    assert_eq!(idx[0].columns[0].ops.as_deref(), Some("jsonb_path_ops"));
+    assert_eq!(idx[1].columns[0].ops.as_deref(), Some("gin_trgm_ops"));
+    assert_eq!(
+        idx[2].columns[0].ops.as_deref(),
+        Some("int4_minmax_multi_ops")
+    );
+}
+
+#[test]
+fn index_clustered() {
+    let idx = indexes(
+        "sqlserver",
+        "a Int\nb Int\n@@index([a], clustered: true)\n@@index([b])",
+    );
+    assert!(idx[0].clustered);
+    assert!(!idx[1].clustered);
+}
+
+#[test]
+fn old_index_json_still_deserializes() {
+    use crate::pivot::table::{Index, IndexColumn};
+    let json = r#"{"name":"idx","columns":[{"column":"a","sort":"asc","nulls":null}],"unique":false,"partial":null,"indexType":null,"include":[]}"#;
+    let idx: Index = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        idx.columns[0],
+        IndexColumn {
+            column: "a".to_string(),
+            sort: SortDirection::Asc,
+            nulls: None,
+            length: None,
+            ops: None,
+        }
+    );
+    assert!(!idx.clustered);
+    // Defaults are not serialized: an unchanged index keeps the same JSON
+    assert_eq!(serde_json::to_string(&idx).unwrap(), json);
+}
+
 // ── Native types (`@db.*`): the scalar must match the native type (#235) ──
 
 const PG: &str = r#"datasource db { provider = "postgresql" url = env("DATABASE_URL") }"#;
@@ -1194,6 +1288,116 @@ fn enum_variant_fields_are_camel_case_and_read_1_0_0_keys() {
             owner_table: "User".to_string()
         }
     );
+}
+
+/// Implicit many-to-many relations of `table`, as `(name, junction, other table)`.
+fn m2m_of(schema: &crate::pivot::Schema, table: &str) -> Vec<(Option<String>, String, String)> {
+    schema
+        .tables
+        .iter()
+        .find(|t| t.name == table)
+        .unwrap()
+        .relations
+        .iter()
+        .filter_map(|r| match &r.kind {
+            RelationKind::ManyToMany { junction, implicit } => {
+                assert!(implicit);
+                Some((r.name.clone(), junction.table.clone(), r.to_table.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn named_implicit_many_to_many_is_kept() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id    Int    @id
+          posts Post[]
+          liked Post[] @relation("Likes")
+        }
+        model Post {
+          id       Int    @id
+          authorId Int
+          author   User   @relation(fields: [authorId], references: [id])
+          likers   User[] @relation("Likes")
+        }
+        "#,
+    )
+    .unwrap();
+    let expected = (Some("Likes".to_string()), "_Likes".to_string());
+    let user = m2m_of(&schema, "User");
+    assert_eq!(user.len(), 1);
+    assert_eq!((user[0].0.clone(), user[0].1.clone()), expected);
+    assert_eq!(user[0].2, "Post");
+    let post = m2m_of(&schema, "Post");
+    assert_eq!(post.len(), 1);
+    assert_eq!((post[0].0.clone(), post[0].1.clone()), expected);
+    assert_eq!(post[0].2, "User");
+    // The one-to-many is still there, on both sides.
+    for t in ["User", "Post"] {
+        let table = schema.tables.iter().find(|x| x.name == t).unwrap();
+        assert!(table
+            .relations
+            .iter()
+            .any(|r| matches!(r.kind, RelationKind::OneToMany)));
+    }
+}
+
+#[test]
+fn unnamed_implicit_many_to_many_keeps_default_junction_name() {
+    let schema = parse_schema(SCHEMA).unwrap();
+    assert_eq!(
+        m2m_of(&schema, "Post"),
+        [(None, "_PostToTag".to_string(), "Tag".to_string())]
+    );
+    assert_eq!(m2m_of(&schema, "Tag").len(), 1);
+}
+
+#[test]
+fn self_implicit_many_to_many_is_kept_once() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model User {
+          id         Int    @id
+          followedBy User[] @relation("UserFollows")
+          following  User[] @relation("UserFollows")
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        m2m_of(&schema, "User"),
+        [(
+            Some("UserFollows".to_string()),
+            "_UserFollows".to_string(),
+            "User".to_string()
+        )]
+    );
+}
+
+#[test]
+fn list_fields_with_different_relation_names_are_not_many_to_many() {
+    let schema = parse_schema(
+        r#"
+        datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+        model A {
+          id Int @id
+          bs B[] @relation("X")
+        }
+        model B {
+          id Int @id
+          as A[] @relation("Y")
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(m2m_of(&schema, "A").is_empty());
+    assert!(m2m_of(&schema, "B").is_empty());
 }
 
 #[test]
