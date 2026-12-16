@@ -14,7 +14,7 @@
 //! assert_eq!(detected.name, "prisma");
 //! ```
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::registry;
 
@@ -50,6 +50,16 @@ pub struct DetectedOrm {
     pub display_name: &'static str,
     /// Whether detection requires no additional confirmation.
     pub certain: bool,
+}
+
+/// A schema file found by [`detect_in_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DetectedSchema {
+    /// ORM the file belongs to.
+    pub orm: DetectedOrm,
+    /// Path of the file, relative to the searched directory.
+    pub path: PathBuf,
 }
 
 /// Result of a schema conversion.
@@ -150,6 +160,35 @@ fn describe_orm(orm: &registry::OrmDescriptor) -> DetectedOrm {
         display_name: orm.display_name,
         certain: orm.certain,
     }
+}
+
+/// Find the schema files of known ORMs in a directory and its subdirectories.
+///
+/// Only ORMs whose extension is unambiguous (`certain`) are detected: a `.ts`
+/// file, for instance, is not necessarily a Drizzle schema. Hidden
+/// directories, dependencies (`node_modules`) and build output (`target`,
+/// `dist`, `build`) are skipped, and the search stops a few levels deep.
+///
+/// Returns the files found, sorted by path and relative to `dir`; empty when
+/// no ORM is detected. Unreadable directories are skipped.
+///
+/// # Examples
+///
+/// ```
+/// use transf_orm_core::api;
+///
+/// for schema in api::detect_in_dir(".") {
+///     println!("{}: {}", schema.orm.display_name, schema.path.display());
+/// }
+/// ```
+pub fn detect_in_dir(dir: impl AsRef<Path>) -> Vec<DetectedSchema> {
+    registry::detect_in_dir(dir.as_ref())
+        .into_iter()
+        .map(|schema| DetectedSchema {
+            orm: describe_orm(schema.orm),
+            path: schema.path,
+        })
+        .collect()
 }
 
 /// Find a registered ORM by name (case-insensitive).
