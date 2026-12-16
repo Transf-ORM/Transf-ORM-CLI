@@ -64,7 +64,7 @@ fn convert_missing_file_fails() {
         .code(1)
         .stdout("")
         .stderr(predicate::str::contains(
-            "error reading tests/fixtures/does-not-exist.prisma",
+            "could not read tests/fixtures/does-not-exist.prisma",
         ));
 }
 
@@ -79,11 +79,17 @@ fn convert_unknown_orm_fails() {
         ));
 }
 
+/// Without a path the schema is detected; the fixtures directory holds several,
+/// so the command must ask which one to use instead of picking one.
 #[test]
-fn convert_without_path_is_a_usage_error() {
+fn convert_without_path_fails_when_several_schemas_are_found() {
     transf_orm()
         .arg("convert")
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("<PATH>"));
+        .code(1)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("schema files found, pass the one to use")
+                .and(predicate::str::contains("verbose.prisma")),
+        );
 }
