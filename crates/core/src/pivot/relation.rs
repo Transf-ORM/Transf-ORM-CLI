@@ -60,10 +60,15 @@ pub struct JunctionTable {
 
 /// Cardinality and structure of an ORM-level relation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RelationKind {
     /// One-to-one — `owner_table` holds the foreign key.
     OneToOne {
+        #[serde(alias = "owner_table")] // key written by pivot 1.0.0
         owner_table: String,
     },
     OneToMany,

@@ -2,7 +2,7 @@ use super::*;
 use crate::pivot::metadata::OrmKind;
 use crate::pivot::relation::{ReferentialAction, RelationKind};
 use crate::pivot::table::{Behavior, IndexType, SortDirection};
-use crate::pivot::types::{DbHint, DefaultFn, DefaultValue, LiteralValue, ScalarType};
+use crate::pivot::types::{ColumnType, DbHint, DefaultFn, DefaultValue, LiteralValue, ScalarType};
 const SCHEMA: &str = r#"
     datasource db {
       provider = "postgresql"
@@ -81,7 +81,7 @@ fn varchar_db_hint_preserved() {
     let email = user.columns.iter().find(|c| c.name == "email").unwrap();
     assert_eq!(
         email.col_type.db_hint,
-        Some(DbHint::VarChar { length: 255 })
+        Some(DbHint::VarChar { length: Some(255) })
     );
 }
 #[test]
@@ -438,10 +438,10 @@ fn parse_full_test_schema() {
     // View
     assert_eq!(schema.views.len(), 1);
     assert_eq!(schema.views[0].name, "UserStats");
-    // Type alias inlining: User.id should be String/Uuid from UuidPk alias
+    // Type alias inlining: User.id comes from `type UuidPk = String @db.Uuid`
     let user = schema.tables.iter().find(|t| t.name == "User").unwrap();
     let user_id = user.columns.iter().find(|c| c.name == "id").unwrap();
-    assert_eq!(user_id.col_type.scalar, ScalarType::String);
+    assert_eq!(user_id.col_type.scalar, ScalarType::Uuid);
     assert_eq!(user_id.col_type.db_hint, Some(DbHint::Uuid));
     assert!(user
         .primary_key
@@ -509,11 +509,67 @@ fn parse_full_test_schema() {
             scale: 2
         })
     );
+    assert_eq!(
+        balance.col_type.scalar,
+        ScalarType::Decimal {
+            precision: 12,
+            scale: 2
+        }
+    );
+    // @db.JsonB on User.metadata: scalar JsonB, no Custom hint
+    let metadata = user.columns.iter().find(|c| c.name == "metadata").unwrap();
+    assert_eq!(metadata.col_type.scalar, ScalarType::JsonB);
+    assert_eq!(metadata.col_type.db_hint, None);
+    // @db.Date on Profile.birthDate
+    let profile = schema.tables.iter().find(|t| t.name == "Profile").unwrap();
+    let birth = profile
+        .columns
+        .iter()
+        .find(|c| c.name == "birthDate")
+        .unwrap();
+    assert_eq!(birth.col_type.scalar, ScalarType::Date);
+    // @db.Timestamptz on Event.happenedAt (PostgreSQL default precision 6)
+    let happened = event
+        .columns
+        .iter()
+        .find(|c| c.name == "happenedAt")
+        .unwrap();
+    assert_eq!(
+        happened.col_type.scalar,
+        ScalarType::Timestamp {
+            precision: 6,
+            with_timezone: true
+        }
+    );
+    // @db.Timestamp(0) on Order.shippedAt
+    let order = schema.tables.iter().find(|t| t.name == "Order").unwrap();
+    let shipped = order
+        .columns
+        .iter()
+        .find(|c| c.name == "shippedAt")
+        .unwrap();
+    assert_eq!(
+        shipped.col_type.scalar,
+        ScalarType::Timestamp {
+            precision: 0,
+            with_timezone: false
+        }
+    );
+    // No native type of test.prisma falls back to an opaque Custom hint
+    for table in &schema.tables {
+        for col in &table.columns {
+            assert!(
+                !matches!(col.col_type.db_hint, Some(DbHint::Custom { .. })),
+                "{}.{} has a Custom hint",
+                table.name,
+                col.name
+            );
+        }
+    }
     // @db.Inet on User.ipAddress
     let ip = user.columns.iter().find(|c| c.name == "ipAddress").unwrap();
     assert_eq!(ip.col_type.db_hint, Some(DbHint::Inet));
     // Unsupported("hstore") on Profile.rawConfig
-    let profile = schema.tables.iter().find(|t| t.name == "Profile").unwrap();
     let raw_config = profile
         .columns
         .iter()
@@ -857,4 +913,285 @@ fn nested_attribute_values_above_the_limit_are_a_schema_error() {
         );
         assert_eq!(err.location().map(|l| l.line), Some(3));
     }
+}
+
+// ── Native types (`@db.*`): the scalar must match the native type (#235) ──
+
+const PG: &str = r#"datasource db { provider = "postgresql" url = env("DATABASE_URL") }"#;
+const MYSQL: &str = r#"datasource db { provider = "mysql" url = env("DATABASE_URL") }"#;
+const MSSQL: &str = r#"datasource db { provider = "sqlserver" url = env("DATABASE_URL") }"#;
+const COCKROACH: &str = r#"datasource db { provider = "cockroachdb" url = env("DATABASE_URL") }"#;
+
+/// Parse one field `x <decl>` in a model under the given datasource and return its type.
+fn native(datasource: &str, decl: &str) -> ColumnType {
+    let input = format!("{datasource}\nmodel M {{\n  id Int @id\n  x {decl}\n}}\n");
+    let schema = parse_schema(&input).unwrap();
+    schema.tables[0]
+        .columns
+        .iter()
+        .find(|c| c.name == "x")
+        .unwrap()
+        .col_type
+        .clone()
+}
+
+fn ts(precision: u8, with_timezone: bool) -> ScalarType {
+    ScalarType::Timestamp {
+        precision,
+        with_timezone,
+    }
+}
+
+fn time(precision: u8, with_timezone: bool) -> ScalarType {
+    ScalarType::Time {
+        precision,
+        with_timezone,
+    }
+}
+
+#[test]
+fn native_date() {
+    let t = native(PG, "DateTime @db.Date");
+    assert_eq!(t.scalar, ScalarType::Date);
+    assert_eq!(t.db_hint, Some(DbHint::Date));
+}
+
+#[test]
+fn native_time_and_timetz() {
+    let t = native(PG, "DateTime @db.Time(3)");
+    assert_eq!(t.scalar, time(3, false));
+    assert_eq!(t.db_hint, Some(DbHint::Time { precision: 3 }));
+    let t = native(PG, "DateTime @db.Timetz(2)");
+    assert_eq!(t.scalar, time(2, true));
+    assert_eq!(t.db_hint, Some(DbHint::Timetz));
+    assert_eq!(native(PG, "DateTime @db.Timetz").scalar, time(6, true));
+}
+
+#[test]
+fn native_timestamp_and_timestamptz() {
+    let t = native(PG, "DateTime @db.Timestamp(0)");
+    assert_eq!(t.scalar, ts(0, false));
+    assert_eq!(t.db_hint, Some(DbHint::Timestamp { precision: 0 }));
+    let t = native(PG, "DateTime @db.Timestamptz(3)");
+    assert_eq!(t.scalar, ts(3, true));
+    assert_eq!(t.db_hint, Some(DbHint::Timestamptz));
+    // Omitted precision = database default, not Prisma's bare-DateTime 3
+    assert_eq!(native(PG, "DateTime @db.Timestamptz").scalar, ts(6, true));
+    assert_eq!(native(MYSQL, "DateTime @db.Timestamp").scalar, ts(0, false));
+}
+
+#[test]
+fn native_decimal() {
+    let t = native(PG, "Decimal @db.Decimal(12, 2)");
+    assert_eq!(
+        t.scalar,
+        ScalarType::Decimal {
+            precision: 12,
+            scale: 2
+        }
+    );
+    assert_eq!(
+        t.db_hint,
+        Some(DbHint::Numeric {
+            precision: 12,
+            scale: 2
+        })
+    );
+    let t = native(PG, "Decimal @db.Numeric(precision: 10, scale: 4)");
+    assert_eq!(
+        t.scalar,
+        ScalarType::Decimal {
+            precision: 10,
+            scale: 4
+        }
+    );
+}
+
+#[test]
+fn native_jsonb_is_a_scalar_not_a_custom_hint() {
+    let t = native(PG, "Json @db.JsonB");
+    assert_eq!(t.scalar, ScalarType::JsonB);
+    assert_eq!(t.db_hint, None);
+    let t = native(PG, "Json @db.Json");
+    assert_eq!(t.scalar, ScalarType::Json);
+    assert_eq!(t.db_hint, None);
+}
+
+#[test]
+fn native_scalars_the_pivot_already_has() {
+    assert_eq!(native(PG, "Int @db.SmallInt").scalar, ScalarType::SmallInt);
+    assert_eq!(native(PG, "Float @db.Real").scalar, ScalarType::Float);
+    assert_eq!(native(PG, "String @db.Uuid").scalar, ScalarType::Uuid);
+    assert_eq!(native(PG, "String @db.Inet").scalar, ScalarType::Inet);
+    assert_eq!(native(PG, "String @db.Xml").scalar, ScalarType::Xml);
+    assert_eq!(
+        native(PG, "String @db.Citext").db_hint,
+        Some(DbHint::Citext)
+    );
+}
+
+#[test]
+fn bare_types_keep_prisma_defaults() {
+    let t = native(PG, "DateTime");
+    assert_eq!(t.scalar, ts(3, false));
+    assert_eq!(t.db_hint, None);
+    assert_eq!(
+        native(PG, "Decimal").scalar,
+        ScalarType::Decimal {
+            precision: 65,
+            scale: 30
+        }
+    );
+    // Native type on a base it does not refine: scalar untouched
+    assert_eq!(native(PG, "String @db.Text").scalar, ScalarType::String);
+}
+
+#[test]
+fn native_mysql_unsigned_and_datetime() {
+    let t = native(MYSQL, "Int @db.UnsignedInt");
+    assert_eq!(t.scalar, ScalarType::Int);
+    assert_eq!(t.db_hint, Some(DbHint::Int { unsigned: true }));
+    assert_eq!(
+        native(MYSQL, "BigInt @db.UnsignedBigInt").db_hint,
+        Some(DbHint::BigInt { unsigned: true })
+    );
+    assert_eq!(
+        native(MYSQL, "Int @db.UnsignedTinyInt").db_hint,
+        Some(DbHint::TinyInt { unsigned: true })
+    );
+    assert_eq!(
+        native(MYSQL, "Int @db.MediumInt").db_hint,
+        Some(DbHint::MediumInt { unsigned: false })
+    );
+    let t = native(MYSQL, "DateTime @db.DateTime(3)");
+    assert_eq!(t.scalar, ScalarType::DateTime { precision: 3 });
+    assert_eq!(t.db_hint, Some(DbHint::DateTime { precision: 3 }));
+    assert_eq!(
+        native(MYSQL, "Float @db.Double").db_hint,
+        Some(DbHint::DoublePrecision)
+    );
+}
+
+#[test]
+fn native_sqlserver_types() {
+    let t = native(MSSQL, "String @db.NVarChar(Max)");
+    assert_eq!(t.db_hint, Some(DbHint::NVarChar { length: None }));
+    assert_eq!(
+        native(MSSQL, "String @db.VarChar(Max)").db_hint,
+        Some(DbHint::VarChar { length: None })
+    );
+    assert_eq!(
+        native(MSSQL, "String @db.NChar(10)").db_hint,
+        Some(DbHint::NChar { length: 10 })
+    );
+    let t = native(MSSQL, "DateTime @db.DateTimeOffset");
+    assert_eq!(t.scalar, ts(7, true));
+    assert_eq!(t.db_hint, Some(DbHint::DateTimeOffset { precision: 7 }));
+    let t = native(MSSQL, "DateTime @db.DateTime2(2)");
+    assert_eq!(t.scalar, ScalarType::DateTime { precision: 2 });
+    assert_eq!(
+        native(MSSQL, "DateTime @db.DateTime").scalar,
+        ScalarType::DateTime { precision: 3 }
+    );
+    let t = native(MSSQL, "String @db.UniqueIdentifier");
+    assert_eq!(t.scalar, ScalarType::Uuid);
+    assert_eq!(t.db_hint, Some(DbHint::UniqueIdentifier));
+    assert_eq!(
+        native(MSSQL, "Float @db.Float(53)").db_hint,
+        Some(DbHint::Float {
+            precision: Some(53)
+        })
+    );
+    assert_eq!(
+        native(MSSQL, "Decimal @db.SmallMoney").db_hint,
+        Some(DbHint::SmallMoney)
+    );
+    assert_eq!(
+        native(MSSQL, "Bytes @db.Image").db_hint,
+        Some(DbHint::Image)
+    );
+}
+
+#[test]
+fn native_cockroach_aliases() {
+    assert_eq!(
+        native(COCKROACH, "String @db.String(40)").db_hint,
+        Some(DbHint::VarChar { length: Some(40) })
+    );
+    let t = native(COCKROACH, "Int @db.Int2");
+    assert_eq!(t.scalar, ScalarType::SmallInt);
+    assert_eq!(t.db_hint, Some(DbHint::SmallInt { unsigned: false }));
+    assert_eq!(
+        native(COCKROACH, "BigInt @db.Int8").db_hint,
+        Some(DbHint::BigInt { unsigned: false })
+    );
+    assert_eq!(
+        native(COCKROACH, "Float @db.Float4").scalar,
+        ScalarType::Float
+    );
+    assert_eq!(
+        native(COCKROACH, "Bytes @db.Bytes").db_hint,
+        Some(DbHint::ByteA)
+    );
+    assert_eq!(
+        native(COCKROACH, "String @db.CatalogSingleChar").db_hint,
+        Some(DbHint::SingleChar)
+    );
+}
+
+#[test]
+fn old_pivot_json_still_deserializes() {
+    let old: Vec<DbHint> = serde_json::from_str(
+        r#"[{"kind":"int"},{"kind":"varChar","length":255},{"kind":"float"}]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        old,
+        vec![
+            DbHint::Int { unsigned: false },
+            DbHint::VarChar { length: Some(255) },
+            DbHint::Float { precision: None },
+        ]
+    );
+    let t: ScalarType = serde_json::from_str(r#"{"kind":"time","precision":3}"#).unwrap();
+    assert_eq!(t, time(3, false));
+    // Defaults are not serialized: unchanged columns keep the same JSON
+    assert_eq!(
+        serde_json::to_string(&DbHint::Int { unsigned: false }).unwrap(),
+        r#"{"kind":"int"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&time(3, false)).unwrap(),
+        r#"{"kind":"time","precision":3}"#
+    );
+}
+
+#[test]
+fn enum_variant_fields_are_camel_case_and_read_1_0_0_keys() {
+    let json = serde_json::to_string(&ScalarType::Timestamp {
+        precision: 3,
+        with_timezone: true,
+    })
+    .unwrap();
+    assert!(json.contains("\"withTimezone\""), "{json}");
+    assert!(!json.contains("with_timezone"), "{json}");
+    // Pivot 1.0.0 wrote these keys in snake_case
+    let old: ScalarType =
+        serde_json::from_str(r#"{"kind":"timestamp","precision":3,"with_timezone":true}"#).unwrap();
+    assert_eq!(old, ts(3, true));
+    let old: DbHint = serde_json::from_str(r#"{"kind":"custom","type_expr":"Foo"}"#).unwrap();
+    assert_eq!(
+        old,
+        DbHint::Custom {
+            type_expr: "Foo".to_string()
+        }
+    );
+    let old: RelationKind =
+        serde_json::from_str(r#"{"kind":"oneToOne","owner_table":"User"}"#).unwrap();
+    assert_eq!(
+        old,
+        RelationKind::OneToOne {
+            owner_table: "User".to_string()
+        }
+    );
 }
