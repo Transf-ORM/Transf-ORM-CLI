@@ -13,6 +13,7 @@ use crate::pivot::table::{
 };
 use crate::pivot::types::{ColumnType, ScalarType};
 use crate::pivot::view::{View, ViewColumn};
+use crate::pivot::DatabaseKind;
 
 // ── Structs ────────────────────────────────────────────────────────────────
 struct RelInfo {
@@ -118,6 +119,7 @@ pub(super) fn resolve_models(
     model_names: &HashSet<String>,
     enum_names: &HashSet<String>,
     type_aliases: &HashMap<String, RawTypeAlias>,
+    database: &DatabaseKind,
 ) -> Result<Vec<Table>, super::super::ImportError> {
     let mut rel_infos: Vec<RelInfo> = Vec::new();
     let mut implicit_m2m: Vec<(String, String, Option<String>)> = Vec::new();
@@ -200,7 +202,8 @@ pub(super) fn resolve_models(
     raw_models
         .iter()
         .map(|raw| {
-            let mut table = build_scalar_table(raw, model_names, enum_names, type_aliases)?;
+            let mut table =
+                build_scalar_table(raw, model_names, enum_names, type_aliases, database)?;
             for ri in rel_infos.iter().filter(|r| r.owner == raw.name) {
                 table.foreign_keys.push(ForeignKey {
                     name: ri.fk_name.clone(),
@@ -303,6 +306,7 @@ fn build_scalar_table(
     model_names: &HashSet<String>,
     enum_names: &HashSet<String>,
     type_aliases: &HashMap<String, RawTypeAlias>,
+    database: &DatabaseKind,
 ) -> Result<Table, super::super::ImportError> {
     let (db_name, db_schema) = mappers::extract_db_naming(raw);
     let primary_key = raw.block_attr("id").map(|a| {
@@ -333,19 +337,20 @@ fn build_scalar_table(
                 .and_then(|v| v.as_ident())
                 .map(mappers::map_index_type);
             Some(Index {
-                name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+                name: mappers::index_name(a),
                 columns: mappers::extract_index_columns(cols_val),
                 unique: false,
                 partial: None,
                 index_type,
                 include: Vec::new(),
+                clustered: mappers::index_clustered(a),
             })
         })
         .collect();
     for a in raw.block_attrs_all("fulltext") {
         let cols_val = a.named("fields").or_else(|| a.positional(0));
         indexes.push(Index {
-            name: a.named("name").and_then(|n| n.as_str().map(String::from)),
+            name: mappers::index_name(a),
             columns: cols_val
                 .map(mappers::extract_index_columns)
                 .unwrap_or_default(),
@@ -355,6 +360,7 @@ fn build_scalar_table(
                 name: "fulltext".to_string(),
             }),
             include: Vec::new(),
+            clustered: mappers::index_clustered(a),
         });
     }
     let mut metadata = OrmMetadata {
@@ -417,12 +423,18 @@ fn build_scalar_table(
                 type_name: effective_base.to_string(),
             }
         };
-        let db_hint = field
+        let native_attr = field
             .attrs
             .iter()
             .chain(alias_attrs.iter())
-            .find(|a| a.path.starts_with("db."))
-            .and_then(|a| mappers::map_db_hint(&a.path, &a.args));
+            .find(|a| a.path.starts_with("db."));
+        let (scalar, db_hint) = match native_attr {
+            Some(a) => (
+                mappers::refine_scalar(scalar, &a.path, &a.args, database),
+                mappers::map_db_hint(&a.path, &a.args, database),
+            ),
+            None => (scalar, None),
+        };
         let default = field
             .attr("default")
             .or_else(|| alias_attrs.iter().find(|a| a.path == "default"))
