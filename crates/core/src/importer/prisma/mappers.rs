@@ -1,4 +1,5 @@
 use super::ast::{RawArg, RawAttr, RawModel, RawValue};
+use crate::importer::ImportError;
 use crate::pivot::relation::ReferentialAction;
 use crate::pivot::table::{IndexColumn, IndexType, SortDirection};
 use crate::pivot::types::{DbHint, DefaultFn, DefaultValue, LiteralValue, ScalarType};
@@ -20,66 +21,50 @@ pub(super) fn extract_db_naming(raw: &RawModel) -> (Option<String>, Option<Strin
     (db_name, db_schema)
 }
 
-/// Extracts a column list from `named("fields")` or `positional(0)`.
-///
-/// Used for `@@unique`, `@@id` and similar multi-column attributes. A column
-/// written with arguments (`a(sort: Desc)`, `title(length: 10)`) is parsed as a
-/// call: its name is kept, so the column is never dropped.
-pub(super) fn extract_columns_from_attr(attr: &RawAttr) -> Vec<String> {
-    match attr.named("fields").or_else(|| attr.positional(0)) {
-        Some(RawValue::Array(items)) => items.iter().filter_map(column_name).collect(),
-        Some(other) => column_name(other).into_iter().collect(),
-        None => Vec::new(),
-    }
-}
-
-/// Column name of one item of a column list: `a`, `"a"` or `a(...)`.
-fn column_name(v: &RawValue) -> Option<String> {
-    match v {
-        RawValue::Call(name, _) => Some(name.clone()),
-        other => other
-            .as_ident()
-            .or_else(|| other.as_str())
-            .map(String::from),
-    }
-}
-
 // ── Index helpers ──────────────────────────────────────────────────────────
 
-/// Parse an index column descriptor from a Prisma attribute value.
-///
-/// Handles both a plain identifier (`email`) and a function-call form
-/// (`email(sort: Desc, length: 10, ops: JsonbPathOps)`) produced by
-/// `@@index([email(sort: Desc)])`.
-pub(super) fn extract_one_index_col(v: &RawValue) -> IndexColumn {
-    let plain = |column: &str| IndexColumn {
-        column: column.to_string(),
+/// Extracts the named options shared by index and key columns.
+fn index_column_with_args(name: &str, args: &[RawArg]) -> Result<IndexColumn, ImportError> {
+    let mut column = IndexColumn {
+        column: name.to_string(),
         sort: SortDirection::Asc,
         nulls: None,
         length: None,
         ops: None,
     };
-    match v {
-        RawValue::Ident(name) => plain(name),
-        RawValue::Call(name, args) => {
-            let named = |key: &str| {
-                args.iter().find_map(|a| match a {
-                    RawArg::Named(k, v) if k == key => Some(v),
-                    _ => None,
-                })
-            };
-            let sort = match named("sort").and_then(RawValue::as_ident) {
-                Some("Desc") => SortDirection::Desc,
-                _ => SortDirection::Asc,
-            };
-            IndexColumn {
-                sort,
-                length: named("length").and_then(RawValue::as_int).map(|n| n as u32),
-                ops: named("ops").and_then(map_index_ops),
-                ..plain(name)
+    for arg in args {
+        match arg {
+            RawArg::Named(key, value) if key == "sort" => {
+                column.sort = match value.as_ident() {
+                    Some("Asc") => SortDirection::Asc,
+                    Some("Desc") => SortDirection::Desc,
+                    _ => return Err(ImportError::schema("index sort must be Asc or Desc")),
+                };
             }
+            RawArg::Named(key, value) if key == "length" => {
+                column.length = Some(
+                    value
+                        .as_int()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            ImportError::schema("index length must be a positive u32")
+                        })?,
+                );
+            }
+            RawArg::Named(key, value) if key == "ops" => column.ops = map_index_ops(value),
+            _ => {}
         }
-        _ => plain(""),
+    }
+    Ok(column)
+}
+
+/// Parses a plain column name or a column call such as `name(sort: Desc, length: 10)`.
+fn extract_one_index_col(v: &RawValue) -> Result<IndexColumn, ImportError> {
+    match v {
+        RawValue::Ident(name) | RawValue::Str(name) => index_column_with_args(name, &[]),
+        RawValue::Call(name, args) => index_column_with_args(name, args),
+        _ => Err(ImportError::schema("expected an index column name")),
     }
 }
 
@@ -126,11 +111,50 @@ pub(super) fn index_clustered(attr: &RawAttr) -> bool {
     attr.named("clustered").and_then(RawValue::as_ident) == Some("true")
 }
 
-pub(super) fn extract_index_columns(v: &RawValue) -> Vec<IndexColumn> {
+/// Parses an ordered list of index columns and their arguments.
+pub(super) fn extract_index_columns(v: &RawValue) -> Result<Vec<IndexColumn>, ImportError> {
     match v {
         RawValue::Array(items) => items.iter().map(extract_one_index_col).collect(),
-        other => vec![extract_one_index_col(other)],
+        other => Ok(vec![extract_one_index_col(other)?]),
     }
+}
+
+/// Separates ordered column names from their non-default options.
+fn split_constraint_columns(columns: Vec<IndexColumn>) -> (Vec<String>, Vec<IndexColumn>) {
+    let names = columns.iter().map(|c| c.column.clone()).collect();
+    let options = columns
+        .into_iter()
+        .filter(|c| {
+            c.sort != SortDirection::Asc
+                || c.length.is_some()
+                || c.nulls.is_some()
+                || c.ops.is_some()
+        })
+        .collect();
+    (names, options)
+}
+
+/// Extracts ordered names and options for a block-level id or unique constraint.
+pub(super) fn extract_constraint_columns(
+    attr: &RawAttr,
+) -> Result<(Vec<String>, Vec<IndexColumn>), ImportError> {
+    let columns = attr
+        .named("fields")
+        .or_else(|| attr.positional(0))
+        .map(extract_index_columns)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(split_constraint_columns(columns))
+}
+
+/// Extracts options for a field-level id or unique constraint.
+pub(super) fn extract_field_constraint_columns(
+    field_name: &str,
+    attr: &RawAttr,
+) -> Result<(Vec<String>, Vec<IndexColumn>), ImportError> {
+    Ok(split_constraint_columns(vec![index_column_with_args(
+        field_name, &attr.args,
+    )?]))
 }
 
 pub(super) fn map_index_type(s: &str) -> IndexType {
@@ -194,20 +218,27 @@ fn length_or_max(args: &[RawArg]) -> Option<Option<u32>> {
 }
 
 /// `(precision, scale)` from positional args, with `precision:` / `scale:` named fallback.
-fn precision_scale(args: &[RawArg]) -> (Option<u8>, Option<u8>) {
-    let named = |key: &str| {
-        args.iter().find_map(|a| match a {
-            RawArg::Named(k, v) if k == key => v.as_int().map(|n| n as u8),
+///
+/// Large or negative integers are not truncated: they give `None`.
+fn precision_scale(args: &[RawArg]) -> (Option<u32>, Option<u32>) {
+    let read = |name: &str, index: usize| {
+        let named = args.iter().find_map(|a| match a {
+            RawArg::Named(k, v) if k == name => Some(v),
             _ => None,
-        })
+        });
+        let positional = args
+            .iter()
+            .filter_map(|a| match a {
+                RawArg::Positional(v) => Some(v),
+                _ => None,
+            })
+            .nth(index);
+        named
+            .or(positional)
+            .and_then(RawValue::as_int)
+            .and_then(|n| u32::try_from(n).ok())
     };
-    let mut pos = args.iter().filter_map(|a| match a {
-        RawArg::Positional(v) => v.as_int().map(|n| n as u8),
-        _ => None,
-    });
-    let p = named("precision").or_else(|| pos.next());
-    let s = named("scale").or_else(|| pos.next());
-    (p, s)
+    (read("precision", 0), read("scale", 1))
 }
 
 /// Fractional-seconds precision of a time type, or the database default when omitted.

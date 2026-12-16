@@ -260,6 +260,7 @@ mod tests {
             primary_key: Some(PrimaryKey {
                 name: None,
                 columns: vec!["id".to_string()],
+                column_options: Vec::new(),
             }),
             indexes: Vec::new(),
             unique_constraints: Vec::new(),

@@ -26,6 +26,9 @@ pub struct PrimaryKey {
     pub name: Option<String>,
     /// Ordered list of column names that form the primary key.
     pub columns: Vec<String>,
+    /// Non-default index options, keyed by column name. Missing entries use defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_options: Vec<IndexColumn>,
 }
 
 /// Sort direction for an index column.
@@ -44,7 +47,7 @@ pub enum NullsPosition {
     Last,
 }
 
-/// A single column entry inside an [`Index`], with its sort options.
+/// A column of an index or key constraint, with its indexing options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexColumn {
@@ -113,6 +116,9 @@ fn is_false(b: &bool) -> bool {
 pub struct UniqueConstraint {
     pub name: Option<String>,
     pub columns: Vec<String>,
+    /// Non-default index options, keyed by column name. Missing entries use defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_options: Vec<IndexColumn>,
 }
 
 /// Check constraint — a boolean SQL expression that every row must satisfy.
