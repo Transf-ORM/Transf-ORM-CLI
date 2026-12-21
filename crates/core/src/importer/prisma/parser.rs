@@ -264,14 +264,7 @@ fn parse_field_type(pair: Pair<Rule>) -> (String, Option<String>, bool, bool) {
     match child.as_rule() {
         Rule::unsupported_type => {
             let mut ut = child.into_inner();
-            let raw = ut
-                .next()
-                .unwrap() // string_lit
-                .into_inner()
-                .next()
-                .unwrap() // string_inner
-                .as_str()
-                .to_string();
+            let raw = parse_string_lit(ut.next().unwrap());
             let modifier = ut.next().map(|m| m.as_str().to_string());
             let is_opt = modifier.as_deref() == Some("?");
             let is_arr = modifier.as_deref() == Some("[]");
@@ -287,6 +280,54 @@ fn parse_field_type(pair: Pair<Rule>) -> (String, Option<String>, bool, bool) {
         }
         _ => (String::new(), None, false, false),
     }
+}
+
+/// Content of a `string_lit` pair, with its escape sequences decoded.
+fn parse_string_lit(pair: Pair<Rule>) -> String {
+    unescape(pair.into_inner().next().unwrap().as_str())
+}
+
+/// Decodes the escape sequences of a Prisma string (the JSON ones: `\"`, `\n`,
+/// `\u00e9`…). An invalid sequence is kept as written.
+fn unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('\\') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let (decoded, len) = match rest.as_bytes().get(1) {
+            Some(b'"') => ('"', 2),
+            Some(b'\\') => ('\\', 2),
+            Some(b'/') => ('/', 2),
+            Some(b'n') => ('\n', 2),
+            Some(b'r') => ('\r', 2),
+            Some(b't') => ('\t', 2),
+            Some(b'b') => ('\u{8}', 2),
+            Some(b'f') => ('\u{c}', 2),
+            Some(b'u') => unescape_unicode(rest).unwrap_or(('\\', 1)),
+            _ => ('\\', 1),
+        };
+        out.push(decoded);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decodes the `\uXXXX` sequence (or surrogate pair) at the start of `s`, and
+/// returns the character with the number of bytes read.
+fn unescape_unicode(s: &str) -> Option<(char, usize)> {
+    let unit = |at: usize| {
+        let hex = s.get(at..)?.strip_prefix("\\u")?.get(..4)?;
+        let is_hex = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        is_hex.then(|| u16::from_str_radix(hex, 16).ok()).flatten()
+    };
+    let first = unit(0)?;
+    if let Some(c) = char::from_u32(first.into()) {
+        return Some((c, 6));
+    }
+    let c = char::decode_utf16([first, unit(6)?]).next()?.ok()?;
+    Some((c, 12))
 }
 
 /// Maximum nesting depth of an attribute value (arrays and function calls).
@@ -356,10 +397,7 @@ fn parse_attr_value(pair: Pair<Rule>, depth: usize) -> Result<RawValue, ImportEr
     }
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
-        Rule::string_lit => {
-            let s = inner.into_inner().next().unwrap().as_str().to_string();
-            Ok(RawValue::Str(s))
-        }
+        Rule::string_lit => Ok(RawValue::Str(parse_string_lit(inner))),
         Rule::integer => inner
             .as_str()
             .parse::<i64>()

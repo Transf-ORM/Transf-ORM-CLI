@@ -275,6 +275,8 @@ pub enum LiteralValue {
     Int(i64),
     Float(f64),
     Bool(bool),
+    /// List literal, the default of an array column (`@default([1, 2])`, `'{}'`).
+    List(Vec<LiteralValue>),
 }
 
 /// Database function called to compute a column's default value.
@@ -282,7 +284,11 @@ pub enum LiteralValue {
 #[serde(rename_all = "camelCase")]
 pub enum DefaultFn {
     Now,
+    /// Random UUID (version 4).
     Uuid,
+    /// Time-ordered UUID (version 7).
+    UuidV7,
+    /// CUID version 1.
     Cuid,
     Cuid2,
     Ulid,
@@ -291,7 +297,8 @@ pub enum DefaultFn {
     /// Encoded as a `DefaultValue`, not as a type, to unify Prisma's
     /// `@default(autoincrement())` and Drizzle's `serial()` at the IR level.
     AutoIncrement,
-    /// Custom function call not covered by other variants.
+    /// Custom function call not covered by other variants, written as in the source
+    /// schema with its arguments (e.g. `nanoid(10)`, `sequence(start: 5)`).
     Custom {
         expr: String,
     },
@@ -315,4 +322,7 @@ pub enum DefaultValue {
     Function(DefaultFn),
     /// Arbitrary SQL expression — escape hatch for defaults the IR cannot model.
     Raw(String),
+    /// The database generates the value, but the schema does not say how (Prisma
+    /// `@default(dbgenerated())`). Not the same as an empty [`Raw`](Self::Raw) expression.
+    DbGenerated,
 }

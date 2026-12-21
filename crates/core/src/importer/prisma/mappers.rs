@@ -398,38 +398,76 @@ pub(super) fn refine_scalar(
     }
 }
 
+/// Map the value of a `@default(...)` attribute.
+///
+/// A function the pivot does not model, or a known one with unexpected arguments,
+/// is kept as [`DefaultFn::Custom`] with its arguments. Returns `None` only for a
+/// value with no pivot equivalent (a function call inside a list): the caller must
+/// then record it as an unknown feature.
 pub(super) fn map_default_value(v: &RawValue) -> Option<DefaultValue> {
-    match v {
-        RawValue::Str(s) => Some(DefaultValue::Literal(LiteralValue::String(s.clone()))),
-        RawValue::Int(n) => Some(DefaultValue::Literal(LiteralValue::Int(*n))),
-        RawValue::Float(f) => Some(DefaultValue::Literal(LiteralValue::Float(*f))),
+    let RawValue::Call(name, args) = v else {
+        return map_literal(v).map(DefaultValue::Literal);
+    };
+    let function = match (name.as_str(), args.as_slice()) {
+        ("autoincrement", []) => DefaultFn::AutoIncrement,
+        ("now", []) => DefaultFn::Now,
+        // Prisma's `uuid()` is a version 4 and `cuid()` a version 1
+        ("uuid", [] | [RawArg::Positional(RawValue::Int(4))]) => DefaultFn::Uuid,
+        ("uuid", [RawArg::Positional(RawValue::Int(7))]) => DefaultFn::UuidV7,
+        ("cuid", [] | [RawArg::Positional(RawValue::Int(1))]) => DefaultFn::Cuid,
+        ("cuid", [RawArg::Positional(RawValue::Int(2))]) | ("cuid2", []) => DefaultFn::Cuid2,
+        ("ulid", []) => DefaultFn::Ulid,
+        ("dbgenerated", []) => return Some(DefaultValue::DbGenerated),
+        ("dbgenerated", [RawArg::Positional(RawValue::Str(expr))]) => {
+            return Some(DefaultValue::Raw(expr.clone()))
+        }
+        _ => DefaultFn::Custom {
+            expr: raw_value_to_psl(v),
+        },
+    };
+    Some(DefaultValue::Function(function))
+}
+
+/// Map a literal default, or `None` if it is or contains a function call.
+fn map_literal(v: &RawValue) -> Option<LiteralValue> {
+    Some(match v {
+        RawValue::Str(s) => LiteralValue::String(s.clone()),
+        RawValue::Int(n) => LiteralValue::Int(*n),
+        RawValue::Float(f) => LiteralValue::Float(*f),
         RawValue::Ident(s) => match s.as_str() {
-            "true" => Some(DefaultValue::Literal(LiteralValue::Bool(true))),
-            "false" => Some(DefaultValue::Literal(LiteralValue::Bool(false))),
-            other => Some(DefaultValue::Literal(LiteralValue::String(
-                other.to_string(),
-            ))),
+            "true" => LiteralValue::Bool(true),
+            "false" => LiteralValue::Bool(false),
+            other => LiteralValue::String(other.to_string()),
         },
-        RawValue::Call(name, args) => match name.as_str() {
-            "autoincrement" => Some(DefaultValue::Function(DefaultFn::AutoIncrement)),
-            "now" => Some(DefaultValue::Function(DefaultFn::Now)),
-            "uuid" => Some(DefaultValue::Function(DefaultFn::Uuid)),
-            "cuid" => Some(DefaultValue::Function(DefaultFn::Cuid)),
-            "cuid2" => Some(DefaultValue::Function(DefaultFn::Cuid2)),
-            "ulid" => Some(DefaultValue::Function(DefaultFn::Ulid)),
-            "dbgenerated" => {
-                let expr = args
-                    .iter()
-                    .find_map(|a| match a {
-                        RawArg::Positional(v) => v.as_str().map(String::from),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                Some(DefaultValue::Raw(expr))
-            }
-            _ => None,
-        },
-        RawValue::Array(_) => None,
+        RawValue::Array(items) => {
+            LiteralValue::List(items.iter().map(map_literal).collect::<Option<_>>()?)
+        }
+        RawValue::Call(..) => return None,
+    })
+}
+
+/// Write a value back in Prisma syntax (`sequence(start: 5)`).
+fn raw_value_to_psl(v: &RawValue) -> String {
+    match v {
+        // JSON escapes are the ones Prisma strings use
+        RawValue::Str(s) => serde_json::Value::String(s.clone()).to_string(),
+        RawValue::Int(n) => n.to_string(),
+        RawValue::Float(f) => format!("{f:?}"),
+        RawValue::Ident(s) => s.clone(),
+        RawValue::Array(items) => {
+            let items: Vec<_> = items.iter().map(raw_value_to_psl).collect();
+            format!("[{}]", items.join(", "))
+        }
+        RawValue::Call(name, args) => {
+            let args: Vec<_> = args
+                .iter()
+                .map(|a| match a {
+                    RawArg::Named(k, v) => format!("{k}: {}", raw_value_to_psl(v)),
+                    RawArg::Positional(v) => raw_value_to_psl(v),
+                })
+                .collect();
+            format!("{name}({})", args.join(", "))
+        }
     }
 }
 

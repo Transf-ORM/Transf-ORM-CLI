@@ -447,11 +447,19 @@ fn build_scalar_table(
             ),
             None => (scalar, None),
         };
-        let default = field
+        let default_attr = field
             .attr("default")
-            .or_else(|| alias_attrs.iter().find(|a| a.path == "default"))
-            .and_then(|a| a.positional(0))
+            .or_else(|| alias_attrs.iter().find(|a| a.path == "default"));
+        let default = default_attr
+            .and_then(|a| a.named("value").or_else(|| a.positional(0)))
             .and_then(mappers::map_default_value);
+        if let Some(a) = default_attr.filter(|_| default.is_none()) {
+            table.metadata.unknown_features.push(UnknownFeature {
+                name: format!("prisma.field.{}.default", field.name),
+                value: mappers::raw_args_to_json(&a.args),
+                recoverable: true,
+            });
+        }
         let db_name = field
             .attr("map")
             .and_then(|a| a.positional(0))
@@ -466,6 +474,9 @@ fn build_scalar_table(
             },
             nullable: field.is_optional,
             default: default.clone(),
+            default_constraint_name: default_attr
+                .and_then(|a| a.named("map"))
+                .and_then(|v| v.as_str().map(String::from)),
         });
         let id_attr = field
             .attr("id")

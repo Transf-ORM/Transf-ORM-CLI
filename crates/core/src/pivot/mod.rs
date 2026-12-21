@@ -238,6 +238,7 @@ mod tests {
                     col_type: ColumnType::simple(ScalarType::Int),
                     nullable: false,
                     default: Some(DefaultValue::Function(DefaultFn::AutoIncrement)),
+                    default_constraint_name: None,
                 },
                 Column {
                     name: "email".to_string(),
@@ -245,6 +246,7 @@ mod tests {
                     col_type: ColumnType::simple(ScalarType::String),
                     nullable: false,
                     default: None,
+                    default_constraint_name: None,
                 },
                 Column {
                     name: "createdAt".to_string(),
@@ -255,6 +257,7 @@ mod tests {
                     }),
                     nullable: false,
                     default: Some(DefaultValue::Function(DefaultFn::Now)),
+                    default_constraint_name: None,
                 },
             ],
             primary_key: Some(PrimaryKey {
