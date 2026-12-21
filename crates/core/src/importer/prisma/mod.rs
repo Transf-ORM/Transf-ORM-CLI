@@ -143,6 +143,8 @@ pub fn parse_schema(input: &str) -> Result<Schema, super::ImportError> {
 }
 
 #[cfg(test)]
+mod prisma_defaults;
+#[cfg(test)]
 mod prisma_diagnostics;
 #[cfg(test)]
 mod tests;

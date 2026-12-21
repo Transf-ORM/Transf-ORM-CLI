@@ -16,6 +16,9 @@ pub struct Column {
     pub col_type: ColumnType,
     pub nullable: bool,
     pub default: Option<DefaultValue>,
+    /// Name of the default constraint (SQL Server `CONSTRAINT df_x DEFAULT ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_constraint_name: Option<String>,
 }
 
 /// Primary key constraint on a table.
