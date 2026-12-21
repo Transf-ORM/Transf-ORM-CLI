@@ -333,6 +333,28 @@ pub(super) fn map_db_hint(path: &str, args: &[RawArg], database: &DatabaseKind) 
     })
 }
 
+/// Number of positional arguments read from a `@db.*` attribute, or `None` when the
+/// attribute as a whole has no effect on the pivot (a required length or precision is
+/// missing: `@db.Char`, `@db.Decimal(10)`).
+pub(super) fn native_type_arg_count(
+    path: &str,
+    args: &[RawArg],
+    database: &DatabaseKind,
+) -> Option<usize> {
+    let native = path.strip_prefix("db.")?;
+    // These only refine the scalar (see `map_db_hint`)
+    if !matches!(native, "Json" | "JsonB" | "Boolean") {
+        map_db_hint(path, args, database)?;
+    }
+    Some(match native {
+        "Decimal" | "Numeric" => 2,
+        "VarChar" | "String" | "Char" | "NVarChar" | "NChar" | "Float" | "VarBinary" | "Binary"
+        | "Bit" | "VarBit" | "Time" | "Timetz" | "DateTime" | "DateTime2" | "DateTimeOffset"
+        | "Timestamp" | "Timestamptz" => 1,
+        _ => 0,
+    })
+}
+
 /// Precision of `@db.DateTime`: SQL Server's legacy `DATETIME` is fixed at
 /// 1/300 s (stored as 3); MySQL `DATETIME(n)` follows [`time_precision`].
 fn datetime_precision(args: &[RawArg], database: &DatabaseKind) -> u8 {
@@ -465,6 +487,9 @@ pub(super) fn raw_value_to_json(v: &RawValue) -> serde_json::Value {
     }
 }
 
+/// Arguments of an attribute as JSON: `true` without arguments, the value itself for a
+/// single positional argument, otherwise an object where the positional arguments are
+/// `_`, `_1`, `_2`…
 pub(super) fn raw_args_to_json(args: &[RawArg]) -> serde_json::Value {
     if args.is_empty() {
         return serde_json::Value::Bool(true);
@@ -480,13 +505,19 @@ pub(super) fn raw_args_to_json(args: &[RawArg]) -> serde_json::Value {
         return positional.into_iter().next().unwrap();
     }
     let mut obj = serde_json::Map::new();
+    let mut positionals = 0;
     for arg in args {
         match arg {
             RawArg::Named(k, v) => {
                 obj.insert(k.clone(), raw_value_to_json(v));
             }
             RawArg::Positional(v) => {
-                obj.insert("_".to_string(), raw_value_to_json(v));
+                let key = match positionals {
+                    0 => "_".to_string(),
+                    n => format!("_{n}"),
+                };
+                obj.insert(key, raw_value_to_json(v));
+                positionals += 1;
             }
         }
     }

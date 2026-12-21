@@ -1,7 +1,7 @@
 // Raw intermediate types produced by the PEG parser (Phase 1).
 // These are internal to the prisma importer — never exposed publicly.
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct RawAttr {
     pub(super) path: String,
     pub(super) args: Vec<RawArg>,
