@@ -28,6 +28,7 @@ pub mod view;
 
 pub use types::{ColumnType, DefaultValue, ScalarType};
 
+use metadata::OrmMetadata;
 use serde::{Deserialize, Serialize};
 
 /// Target database engine.
@@ -79,6 +80,9 @@ pub struct Enum {
     pub db_name: Option<String>,
     pub db_schema: Option<String>,
     pub values: Vec<EnumValue>,
+    /// Source ORM features of the enum and its values with no IR equivalent.
+    #[serde(default)]
+    pub metadata: OrmMetadata,
 }
 
 /// A field inside a PostgreSQL composite type.
@@ -220,7 +224,6 @@ impl Schema {
 
 #[cfg(test)]
 mod tests {
-    use super::metadata::OrmMetadata;
     use super::relation::{CascadeOptions, JunctionTable, RelationKind};
     use super::table::{Behavior, Column, PrimaryKey, Table};
     use super::types::{ColumnType, DefaultFn, DefaultValue, ScalarType};

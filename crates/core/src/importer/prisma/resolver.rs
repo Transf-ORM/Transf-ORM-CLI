@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::ast::{RawAttr, RawField, RawModel, RawTypeAlias, RawValue};
 use super::behaviors;
 use super::mappers;
+use super::unknown;
 
 use crate::pivot::metadata::{OrmKind, OrmMetadata, UnknownFeature};
 use crate::pivot::relation::{
@@ -25,24 +26,6 @@ struct RelInfo {
     on_update: Option<ReferentialAction>,
     rel_name: Option<String>,
     fk_name: Option<String>,
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────────
-fn push_unknown_attrs(
-    metadata: &mut OrmMetadata,
-    attrs: &[RawAttr],
-    known: &[&str],
-    name_prefix: &str,
-) {
-    for attr in attrs {
-        if !known.contains(&attr.path.as_str()) {
-            metadata.unknown_features.push(UnknownFeature {
-                name: format!("{}{}", name_prefix, attr.path),
-                value: mappers::raw_args_to_json(&attr.args),
-                recoverable: true,
-            });
-        }
-    }
 }
 
 // ── Resolvers ──────────────────────────────────────────────────────────────
@@ -93,14 +76,8 @@ pub(super) fn resolve_views(
                     recoverable: true,
                 });
             }
-            const KNOWN_VIEW_BLOCK_ATTRS: &[&str] = &["map", "schema", "ignore"];
-            push_unknown_attrs(
-                &mut metadata,
-                &raw.block_attrs,
-                KNOWN_VIEW_BLOCK_ATTRS,
-                "prisma.",
-            );
-            let _ = (enum_names, type_aliases); // view columns not resolved into IR scalars yet
+            unknown::record_view_attrs(&mut metadata, &raw, type_aliases);
+            let _ = enum_names; // view columns not resolved into IR scalars yet
             Ok(View {
                 name: raw.name.clone(),
                 db_name,
@@ -386,15 +363,7 @@ fn build_scalar_table(
             recoverable: true,
         });
     }
-    const KNOWN_BLOCK_ATTRS: &[&str] = &[
-        "map", "schema", "id", "unique", "index", "fulltext", "ignore",
-    ];
-    push_unknown_attrs(
-        &mut metadata,
-        &raw.block_attrs,
-        KNOWN_BLOCK_ATTRS,
-        "prisma.",
-    );
+    unknown::record_block_attrs(&mut metadata, &raw.block_attrs);
     let mut table = Table {
         name: raw.name.clone(),
         db_name,
@@ -413,6 +382,11 @@ fn build_scalar_table(
     let mut ignored_fields: Vec<String> = Vec::new();
     for field in &raw.fields {
         if model_names.contains(&field.base_type) {
+            // Not a column: the relation is built by `resolve_models`
+            if field.attr("ignore").is_some() {
+                ignored_fields.push(field.name.clone());
+            }
+            unknown::record_relation_field_attrs(&mut table.metadata, field);
             continue;
         }
         let alias = type_aliases.get(&field.base_type);
@@ -420,6 +394,12 @@ fn build_scalar_table(
             .map(|a| a.base_type.as_str())
             .unwrap_or(&field.base_type);
         let alias_attrs = alias.map(|a| a.attrs.as_slice()).unwrap_or(&[]);
+        // The field's own attribute wins over the one of its type alias
+        let attr = |path: &str| {
+            field
+                .attr(path)
+                .or_else(|| alias_attrs.iter().find(|a| a.path == path))
+        };
         let scalar = if let Some(raw_type) = &field.unsupported_type {
             ScalarType::Unsupported {
                 type_name: raw_type.clone(),
@@ -447,13 +427,10 @@ fn build_scalar_table(
             ),
             None => (scalar, None),
         };
-        let default = field
-            .attr("default")
-            .or_else(|| alias_attrs.iter().find(|a| a.path == "default"))
+        let default = attr("default")
             .and_then(|a| a.positional(0))
             .and_then(mappers::map_default_value);
-        let db_name = field
-            .attr("map")
+        let db_name = attr("map")
             .and_then(|a| a.positional(0))
             .and_then(|v| v.as_str().map(String::from));
         table.columns.push(Column {
@@ -467,9 +444,7 @@ fn build_scalar_table(
             nullable: field.is_optional,
             default: default.clone(),
         });
-        let id_attr = field
-            .attr("id")
-            .or_else(|| alias_attrs.iter().find(|a| a.path == "id"));
+        let id_attr = attr("id");
         if id_attr.is_some() && table.primary_key.is_none() {
             let pk_name = id_attr
                 .and_then(|a| a.named("map"))
@@ -479,18 +454,13 @@ fn build_scalar_table(
                 columns: vec![field.name.clone()],
             });
         }
-        let unique_attr = field
-            .attr("unique")
-            .or_else(|| alias_attrs.iter().find(|a| a.path == "unique"));
-        if let Some(a) = unique_attr {
+        if let Some(a) = attr("unique") {
             table.unique_constraints.push(UniqueConstraint {
                 name: a.named("map").and_then(|v| v.as_str().map(String::from)),
                 columns: vec![field.name.clone()],
             });
         }
-        let has_updated_at =
-            field.attr("updatedAt").is_some() || alias_attrs.iter().any(|a| a.path == "updatedAt");
-        if has_updated_at {
+        if attr("updatedAt").is_some() {
             table.behaviors.push(Behavior::UpdatedAt {
                 column: field.name.clone(),
             });
@@ -498,27 +468,10 @@ fn build_scalar_table(
         table
             .behaviors
             .extend(behaviors::detect_behaviors(field, effective_base, &default));
-        if field.attr("ignore").is_some() {
+        if attr("ignore").is_some() {
             ignored_fields.push(field.name.clone());
         }
-        const KNOWN_FIELD_ATTRS: &[&str] = &[
-            "id",
-            "default",
-            "unique",
-            "map",
-            "updatedAt",
-            "ignore",
-            "relation",
-        ];
-        for attr in &field.attrs {
-            if !KNOWN_FIELD_ATTRS.contains(&attr.path.as_str()) && !attr.path.starts_with("db.") {
-                table.metadata.unknown_features.push(UnknownFeature {
-                    name: format!("prisma.field.{}.{}", field.name, attr.path),
-                    value: mappers::raw_args_to_json(&attr.args),
-                    recoverable: true,
-                });
-            }
-        }
+        unknown::record_column_attrs(&mut table.metadata, field, alias_attrs, database);
     }
     if !ignored_fields.is_empty() {
         table.metadata.unknown_features.push(UnknownFeature {

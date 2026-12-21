@@ -9,6 +9,7 @@ mod behaviors;
 mod mappers;
 mod parser;
 mod resolver;
+mod unknown;
 
 use ast::{RawModel, RawTypeAlias};
 use parser::{PrismaParser, Rule};
@@ -142,6 +143,8 @@ pub fn parse_schema(input: &str) -> Result<Schema, super::ImportError> {
     Ok(schema)
 }
 
+#[cfg(test)]
+mod prisma_attributes;
 #[cfg(test)]
 mod prisma_diagnostics;
 #[cfg(test)]

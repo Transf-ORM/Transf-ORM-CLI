@@ -4,7 +4,9 @@ use pest::Span;
 use pest_derive::Parser;
 
 use super::ast::{RawArg, RawAttr, RawField, RawModel, RawTypeAlias, RawValue};
+use super::unknown;
 use crate::importer::{ImportError, SourceLocation};
+use crate::pivot::metadata::{OrmKind, OrmMetadata};
 use crate::pivot::{DatabaseKind, Enum, EnumValue};
 
 #[derive(Parser)]
@@ -411,6 +413,10 @@ pub(super) fn parse_enum_block(pair: Pair<Rule>) -> Result<Enum, ImportError> {
     let mut db_name: Option<String> = None;
     let mut db_schema: Option<String> = None;
     let mut values: Vec<EnumValue> = Vec::new();
+    let mut metadata = OrmMetadata {
+        source_orm: Some(OrmKind::Prisma),
+        ..Default::default()
+    };
 
     for entry in inner {
         let child = entry.into_inner().next().unwrap();
@@ -430,6 +436,7 @@ pub(super) fn parse_enum_block(pair: Pair<Rule>) -> Result<Enum, ImportError> {
                     }
                     _ => {}
                 }
+                unknown::record_enum_attr(&mut metadata, &attr);
             }
             Rule::enum_value => {
                 let mut ev = child.into_inner();
@@ -442,6 +449,7 @@ pub(super) fn parse_enum_block(pair: Pair<Rule>) -> Result<Enum, ImportError> {
                             .positional(0)
                             .and_then(|v| v.as_str().map(String::from));
                     }
+                    unknown::record_enum_value_attr(&mut metadata, &val_name, &attr);
                 }
                 values.push(EnumValue {
                     name: val_name,
@@ -456,5 +464,6 @@ pub(super) fn parse_enum_block(pair: Pair<Rule>) -> Result<Enum, ImportError> {
         db_name,
         db_schema,
         values,
+        metadata,
     })
 }
